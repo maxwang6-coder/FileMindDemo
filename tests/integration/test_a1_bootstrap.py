@@ -132,7 +132,9 @@ def test_bootstrap_commands_work_from_project_root(tmp_path):
     def run(module, *args):
         return subprocess.run([sys.executable, '-m', module, '--config', str(config), *args],
                               capture_output=True, text=True, timeout=20)
-    assert run('scripts.init_db').returncode == 0
+    initialized = run('scripts.init_db')
+    assert initialized.returncode == 0
+    assert f'Database schema version {SCHEMA_VERSION} initialized' in initialized.stdout
     dest = str(tmp_path / 'demo_docs')
     assert run('scripts.seed_demo', '--dest', dest).returncode == 0
     duplicate = run('scripts.seed_demo', '--dest', dest)

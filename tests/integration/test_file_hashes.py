@@ -228,15 +228,15 @@ def test_hashing_preserves_sources_and_database(authorized):
         before.st_size, before.st_mtime_ns, before.st_ctime_ns)
 
 
-# 验证显式哈希检查与元数据检查命令分别返回对应报告模式。
-def test_verify_content_cli_is_opt_in(authorized, tmp_path):
+# 验证哈希与元数据参数分别返回对应模式，哈希检查不能和正文解析模式混用。
+def test_verify_hash_cli_is_opt_in(authorized, tmp_path):
     settings, root = authorized
     (root / 'notes.txt').write_bytes(b'abc')
     config = tmp_path / 'config.local.toml'
     config.write_text('DATA_DIR = ' + json.dumps(str(settings.DATA_DIR)) + '\nROOT_PATH = '
                       + json.dumps(str(root)) + '\n')
     base = [sys.executable, '-m', 'scripts.scan', '--config', str(config), '--root-id', 'demo']
-    run = subprocess.run(base + ['--verify-content'], capture_output=True, text=True, timeout=10)
+    run = subprocess.run(base + ['--verify-hash'], capture_output=True, text=True, timeout=10)
     assert run.returncode == 0, run.stdout + run.stderr
     result = json.loads(run.stdout)
     assert result['mode'] == 'content_hashes' and result['complete'] is True
@@ -244,6 +244,13 @@ def test_verify_content_cli_is_opt_in(authorized, tmp_path):
     run = subprocess.run(base + ['--metadata-only'], capture_output=True, text=True, timeout=10)
     assert run.returncode == 0
     assert json.loads(run.stdout)['mode'] == 'metadata_only'
+    run = subprocess.run(base + ['--verify-hash', '--verify-content'], capture_output=True, text=True, timeout=10)
+    assert run.returncode == 2
+    assert 'not allowed with argument --verify-hash' in run.stderr
+    assert run.stdout == ''
+    with sqlite3.connect(settings.DATA_DIR / DB_NAME) as db:
+        assert db.execute('SELECT count(*) FROM files').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM jobs').fetchone()[0] == 0
 
 
 # 验证枚举后文件已变化时先延迟重试，再读取新的稳定版本。
@@ -271,14 +278,14 @@ def test_change_since_enumeration_retries_before_reading(authorized, monkeypatch
     assert result.sha256 == hashlib.sha256(b'new content').hexdigest()
 
 
-# 验证大小和修改时间保持不变时，仍通过 ctime 发现内容变化。
-def test_same_size_and_preserved_mtime_still_checks_ctime(authorized, monkeypatch):
+# 记录不比较 ctime 后的边界：同大小且恢复 mtime 的读后修改，仅下一次完整哈希能发现。
+def test_restored_mtime_change_is_detected_by_next_hash_scan(authorized, monkeypatch):
     settings, root = authorized
     path = root / 'notes.txt'
     path.write_bytes(b'old')
     original_read = scan._read_sha256
     calls = []
-    # 改写文件但保留大小和修改时间，验证变化仍能通过 ctime 被检测。
+    # 首次读取完后改写等长字节并恢复 mtime，模拟指纹无法区分的来源变化。
     def rewrite_preserving_mtime(stream, *, max_bytes):
         result = original_read(stream, max_bytes=max_bytes)
         calls.append(1)
@@ -289,8 +296,11 @@ def test_same_size_and_preserved_mtime_still_checks_ctime(authorized, monkeypatc
         return result
     monkeypatch.setattr(scan, '_read_sha256', rewrite_preserving_mtime)
     result = scan.collect_file_hashes(settings, 'demo', sleep=lambda _: None).files[0]
-    assert result.status == 'stable' and result.attempts == 2
-    assert result.sha256 == hashlib.sha256(b'new').hexdigest()
+    assert result.status == 'stable' and result.attempts == 1
+    assert result.sha256 == hashlib.sha256(b'old').hexdigest()
+    monkeypatch.setattr(scan, '_read_sha256', original_read)
+    following = scan.collect_file_hashes(settings, 'demo', sleep=lambda _: None).files[0]
+    assert following.sha256 == hashlib.sha256(b'new').hexdigest()
 
 
 # 验证单文件不可读时保留其他稳定结果，但报告明确不完整。
@@ -335,7 +345,7 @@ def test_cli_oversize_reports_failure_without_truncating(authorized, tmp_path):
     config.write_text('DATA_DIR = ' + json.dumps(str(settings.DATA_DIR)) + '\nROOT_PATH = '
                       + json.dumps(str(root)) + '\n')
     command = [sys.executable, '-m', 'scripts.scan', '--config', str(config),
-               '--root-id', 'demo', '--verify-content', '--max-file-mib', '1']
+               '--root-id', 'demo', '--verify-hash', '--max-file-mib', '1']
     run = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert run.returncode != 0
     result = json.loads(run.stdout)

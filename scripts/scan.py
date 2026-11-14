@@ -18,11 +18,12 @@ def main():
     parser.add_argument('--root-path', help='Explicit local root grant (overrides TOML)')
     parser.add_argument('--root-id', required=True)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--verify-content', action='store_true', help='Inspect stable hashes without changing file records')
+    mode.add_argument('--verify-hash', action='store_true', help='Inspect stable hashes without changing file records')
+    mode.add_argument('--verify-content', action='store_true', help='Scan, parse and save versioned text chunks; never change source files')
     mode.add_argument('--metadata-only', action='store_true', help='Inspect metadata without reading source bytes or updating records')
     mode.add_argument('--sync', action='store_true', help='Full scan (also the default); never change source files')
     parser.add_argument('--max-file-mib', type=int, default=20,
-                        help='Per-file read limit for --verify-content/--sync (default: 20 MiB)')
+                        help='Per-file read limit for scans, --verify-hash and --verify-content (default: 20 MiB)')
     args = parser.parse_args()
     config_args = []
     for name, value in (('--config', args.config), ('--root-path', args.root_path)):
@@ -30,21 +31,21 @@ def main():
             config_args.extend([name, value])
     try:
         configuration = load_settings(config_args)
-        if not args.metadata_only and not args.verify_content:
-            with data_directory_lock(configuration.DATA_DIR):
+        # 三种模式共用同一把进程锁；仅正式扫描检查迁移并写入登记。
+        with data_directory_lock(configuration.DATA_DIR):
+            if args.metadata_only:
+                report = collect_file_metadata(configuration, args.root_id)
+            elif args.verify_hash:
+                report = collect_file_hashes(configuration, args.root_id,
+                                             max_file_bytes=args.max_file_mib * 1024 * 1024)
+            else:
                 check_existing_database(configuration.DATA_DIR)
                 report = scan_root(configuration, args.root_id,
                                    acquire_process_lock=False,
+                                   verify_content=args.verify_content,
                                    max_file_bytes=args.max_file_mib * 1024 * 1024)
-        else:
-            with data_directory_lock(configuration.DATA_DIR):
-                if args.verify_content:
-                    report = collect_file_hashes(configuration, args.root_id,
-                                                 max_file_bytes=args.max_file_mib * 1024 * 1024)
-                else:
-                    report = collect_file_metadata(configuration, args.root_id)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-        result_mode = 'metadata_only' if args.metadata_only else 'content_hashes' if args.verify_content else 'root_scan'
+        result_mode = 'metadata_only' if args.metadata_only else 'content_hashes' if args.verify_hash else 'root_scan'
         print(json.dumps({'mode': result_mode, 'complete': False,
                           'error': str(error)}, ensure_ascii=False))
         parser.exit(1)
@@ -53,7 +54,7 @@ def main():
         result['file_count'] = len(report.files)
     if not args.metadata_only:
         result['max_file_bytes'] = args.max_file_mib * 1024 * 1024
-        if args.verify_content:
+        if args.verify_hash:
             result['stable_count'] = sum(item.status == 'stable' for item in report.files)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if not result['complete']:

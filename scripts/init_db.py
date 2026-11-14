@@ -4,7 +4,7 @@ import argparse
 import sqlite3
 
 from app.config import load_settings
-from app.db import initialize_database
+from app.db import SCHEMA_VERSION, initialize_database
 from app.process_lock import data_directory_lock
 
 
@@ -25,7 +25,7 @@ def main():
             initialize_database(configuration, root_id=args.root_id)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         parser.exit(1, f'Initialization failed: {error}\n')
-    print('Database schema version 1 initialized; existing records preserved.')
+    print(f'Database schema version {SCHEMA_VERSION} initialized; existing records preserved.')
 
 
 if __name__ == '__main__':

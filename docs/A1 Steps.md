@@ -2,6 +2,8 @@
 
 本文统一记录 A1 各步骤的实现、运行命令和验证结果。当前五步工程实现已完成；浏览器人工点击验收和用户独立练习仍待记录。各步测试数量是当时的实际结果，早期段落描述各步交付时的状态。第五步改变了默认扫描命令与故障处理，当前用法见[第五步](#step-5)，不要照搬早期不带开关的只读命令。
 
+A2 已接入正文解析，当前新增行为见 [A2 实现步骤](<A2 Steps.md>)；本文的“不解析正文”和 schema 2 等描述保留各步交付时的历史含义。A1 的 --verify-hash/--metadata-only 仍只检查，当前 CLI 默认/--sync 仍只同步登记；网页默认开启 A2，schema 已迁移为 3。
+
 <a id="step-1"></a>
 
 ## 第一步 数据库、样例和目录边界
@@ -148,7 +150,7 @@ CLI 使用与服务相同的 DATA_DIR 锁。旧服务持锁时正常停止旧服
 - 不更新 files/roots，不改 manifest，不分配 UUID，不递增版本。
 - 不判断改名、复制或删除，不将缺失项标为 missing。
 - 不实现页面扫描按钮、后台轮询或新的 API。
-- 第二步交付时不支持 `--verify-content`；第三步已增加分块哈希用途，见下文。
+- 第二步交付时不支持 `--verify-hash`；第三步已增加分块哈希用途，见下文。
 
 超过 MAX_FILES 或遍历/stat 失败时，CLI 输出 complete=false 并非零退出，不返回一个截断后冒充完整的文件列表。权限失败的范围级恢复与 unavailable 持久化属于步骤 5；当前保守地让整次清点失败，旧数据不动。
 
@@ -172,10 +174,10 @@ CLI 使用与服务相同的 DATA_DIR 锁。旧服务持锁时正常停止旧服
 ### 怎样运行
 
 ```sh
-.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-content
+.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-hash
 ```
 
-不带 --verify-content 仍是第二步的 metadata_only，不读源文件字节。带参数时输出 content_hashes，SHA256 只用于内容比较，不代替 UUID。默认每文件 20MiB，来自手册第 5 章规模限制；本机可用 `--max-file-mib 30` 调整，必须是正整数。
+不带 --verify-hash 仍是第二步的 metadata_only，不读源文件字节。带参数时输出 content_hashes，SHA256 只用于内容比较，不代替 UUID。默认每文件 20MiB，来自手册第 5 章规模限制；本机可用 `--max-file-mib 30` 调整，必须是正整数。
 
 ### SHA256 可以理解成内容指纹
 
@@ -188,14 +190,14 @@ CLI 使用与服务相同的 DATA_DIR 锁。旧服务持锁时正常停止旧服
 1. 先收集第二步的候选元数据，再核对当前根授权。
 2. 安全打开源文件，用 fstat 检查实际打开的对象必须是授权设备上的普通文件。
 3. 第一次尝试比较枚举快照与打开时状态；如果已经变化，先不读，进入延迟重试。
-4. 保存读取前的设备号、inode、大小、mtime_ns、ctime_ns。按块读完整个文件，记录总字节数。
-5. 读取后再次 fstat；五项必须相同，总字节数也必须等于读取前大小。
+4. 保存读取前的设备号、inode、大小、mtime_ns。按块读完整个文件，记录总字节数。
+5. 读取后再次 fstat；这四项必须相同，总字节数也必须等于读取前大小。根据 2026-11-11 用户要求，ctime/atime 不参与来源指纹比较。
 6. 安全重开同一路径但不再读取正文，确认该名字现在仍对应刚才的对象。防止旧文件描述符指向被移走的文件，却把其哈希当成当前位置内容。
 7. 首次发现变化，丢弃本次 digest，等待 1 秒后从头重算一次。第二次仍变化，标 unstable，sha256=null。
 
 1 秒是当前实现参数，手册未规定具体间隔。测试传入假的 sleep 回调，只记录等待要求，不让测试真的等 1 秒；测试代码在指定读取节点修改临时文件来制造变化，不靠长时间 sleep 碰运气。
 
-mtime 相同、大小相同也不能直接认为没变，所以同时比较 ctime 和身份信息。它们仍不是绝对保证：文件可以在最后检查之后再次变更，后续索引和查询必须继续校验版本；也不能据此证明没有其他程序持有一个暂时没写入的文件句柄。
+mtime 相同、大小相同也不能证明内容没变，所以仍检查文件身份并执行完整哈希。ctime 已按用户要求从所有来源指纹检查中移除；若来源被等长改写且 mtime 被恢复，仅元数据检查无法发现，不能宣传覆盖这种情况。文件也可以在最后检查之后再次变更；现有检查不能证明没有其他程序持有一个暂时没写入的文件句柄。
 
 ### 为什么不用普通 open 直接读取
 
@@ -225,7 +227,7 @@ file_count 是候选总数，stable_count 是稳定读完的数量。任何候�
 ### 实际验证
 
 - 修改前完整回归：60 passed，1 条既有 Starlette/httpx 弃用警告。
-- 首批 12 个新验收测试在实现前失败：缺少哈希入口与 --verify-content；实现后通过，再补充 5 项边界测试。
+- 首批 12 个新验收测试在实现前失败：缺少哈希入口与 --verify-hash；实现后通过，再补充 5 项边界测试。
 - 最终完整回归：77 passed，1 条同样的弃用警告，没有新增或升级依赖。
 - 对自写 demo_docs 实际运行上述命令：13 个候选、13 个 stable、complete=true；跳过 1 个 JSON 和 1 个符号链接。
 - notes_01.txt 与 notes_copy.txt 得到相同指纹 `b58778abb1fa77148c1d0f62bd6f2fa74bf98276d6ea85055e0e0c0606ef9a19`，仍保留两条结果。
@@ -307,7 +309,7 @@ missing 只是“登记簿上记着以前见过，现在确认不在原位置”
 .venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --sync
 ```
 
---sync 自动执行稳定哈希，不必再加 --verify-content。原来的两个命令用途保留：不带这两个开关只清点元数据；只带 --verify-content 只计算和报告哈希；只有 --sync 更新 files 表。默认每文件 20MiB，可用 --max-file-mib 调整，仍受 MAX_FILES 限制。
+--sync 自动执行稳定哈希，不必再加 --verify-hash。原来的两个命令用途保留：不带这两个开关只清点元数据；只带 --verify-hash 只计算和报告哈希；只有 --sync 更新 files 表。默认每文件 20MiB，可用 --max-file-mib 调整，仍受 MAX_FILES 限制。
 
 成功报告 mode=identity_sync、complete=true、applied=true。counts 中 added 是新建编号数，initialized 是原有编号首次补哈希数，modified 是内容变化数，renamed 是确认改名数，metadata_updated 是仅元数据变化数，unchanged 是无变化数，missing 是本次新确认缺失数。已 missing 的历史行不会每次重复计入 missing。正常拒绝应用时 applied=false；更早的异常输出 complete=false 和 error，退出码非零。
 
@@ -372,7 +374,7 @@ unavailable 和 missing 都是程序登记状态，不会改变原文件。当�
 .venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --metadata-only
 
 # 只检查稳定哈希，不更新文件记录
-.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-content
+.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-hash
 ```
 
 这次明确调整了前几步的默认命令：手册 A1 验收要求 `python -m scripts.scan --root-id demo` 是正式扫描，原元数据功能现在必须加 --metadata-only。本机仍必须有当前 ROOT_PATH 授权；示例用 --config 指向已经生成的本机样例配置，不会从数据库自动扩大授权。所有命令在项目根目录运行。
@@ -491,7 +493,7 @@ git diff --check
 
 [身份测试](../tests/integration/test_file_identity.py) 统一直接调用 scan_root，保留编号、版本、复制、改名、硬链接、清单、锁和并发变化等断言。原单文件超限整批不写用例改为验证现行的故障隔离与成功范围缺失确认；原链接替换用例验证 unavailable、保留编号且不误标 missing。权限与 SQL 回滚的两个重复旧用例删除，由 [正式范围测试](../tests/integration/test_scan_root.py) 继续验证故障隔离、恢复和事务回滚报告。
 
-仍被 --metadata-only、--verify-content 调用的函数不是废弃函数，予以保留；启动工厂、路由与回调也不按普通直接调用来误删。核查 Python 源码后没有旧同步入口、旧报告类型或已删除授权方法的剩余引用；历史步骤文字保留，当前规格和 README 已同步。
+仍被 --metadata-only、--verify-hash 调用的函数不是废弃函数，予以保留；启动工厂、路由与回调也不按普通直接调用来误删。核查 Python 源码后没有旧同步入口、旧报告类型或已删除授权方法的剩余引用；历史步骤文字保留，当前规格和 README 已同步。
 
 实际验证：迁移后的身份及范围测试 35 passed；`.venv/bin/python -m pytest -q` 为 116 passed、1 条已有 Starlette/httpx 弃用提示。相较上轮减少 2 个重复测试，没有删除对应的正式安全检查。前端未改动，沿用已有构建，不重复构建；没有扫描私人资料、启动常驻服务或提交 Git。
 
@@ -504,4 +506,12 @@ scan_root 按授权与锁、任务启动、限制与旧快照、枚举与哈希�
 同时补充目录枚举、哈希与重试、任务受理和执行、配置加载、数据库迁移和文件更新、鉴权与应用创建、前端扫描提交等关键流程的步骤说明。仅说明正在做什么和必要原因，不改变执行分支、参数或断言。
 
 实际验证：排除文档字符串后的 Python AST 与修改前一致，函数内不再保留重复英文文档字符串，前端非注释内容保持不变；`sh scripts/frontend.sh run build` 成功；`.venv/bin/python -m pytest -q` 为 116 passed、1 条已有弃用提示。未新增依赖、启动服务或提交 Git。
+
+### 哈希命令改名 2026-11-09
+
+根据用户要求，原只读哈希参数 `--verify-content` 改为 `--verify-hash`。本文前面的哈希命令统一使用现名，历史验证数量仍属于各次记录。`--verify-content` 留给手册 A2 的正文解析入口，当前尚未实现且不保留哈希别名；网页 API 的 `verify_content` 字段不变。详见 [设计决策 D14](decisions.md#d14-哈希检查-cli-改名-2026-11-09)。
+
+扫描 CLI 的 `main` 通过 argparse 将 `--verify-hash` 保存为 `args.verify_hash`，再走原有 `collect_file_hashes` 分支。只修改名称，不改 SHA256 算法、读取稳定性检查和 JSON 报告模式，也不新增 A2 功能。
+
+实际验证：`.venv/bin/python -m pytest -q tests/integration/test_file_hashes.py tests/integration/test_file_identity.py` 为 39 passed，覆盖新参数成功、超限失败、只读不写库及旧参数拒绝。修改的三个 Python 文件无编辑器诊断。前端未修改，已确认构建产物存在；未重新构建或运行全量测试。Git 状态检查因系统 Git 报缺少开发工具而未完成，未提交或推送。
 

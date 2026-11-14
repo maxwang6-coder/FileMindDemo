@@ -2,6 +2,19 @@
 
 用于记录实际理解、练习和仍有疑问的内容。阅读过解释不等于已能独立实现；以下清单不是已完成声明。
 
+## A2 待用户独立验证的学习内容
+
+2026-11-09 已完成 A2 工程实现和入门说明，详细解释见 [A2 实现步骤](<A2 Steps.md>)。以下是练习目标，不声明用户已经掌握：
+
+- 能区分源文件字节、Parser 提取的 Block、供检索的 Chunk，以及它们的来源位置。
+- 能解释 TXT 编码、BOM、换行和 NFC；知道规范化文本下标不能直接当原文偏移。
+- 能手算 1500 字符在 800/120 参数下的三个区间，说明不跨页和短块保留的原因。
+- 能从 scan_root 讲到 parse_file、parse_snapshot、chunk_blocks、apply_content_records，指出哪里只读源文件、哪里写应用数据。
+- 能解释进程和线程的区别，以及超时后 terminate/kill/join 各做什么。
+- 能用 30 天→失败版本→14 天讲清文件 ID、content_rev、chunk_id、旧证据失效与诊断历史。
+- 能解释 fixture、tmp_path、monkeypatch、parametrize 和 raises；能说明真实超时、版本恢复、SQL 回滚测试分别证明什么。
+- 亲自在浏览器点击扫描并查看成功与失败原因，抽查 TXT/PDF/DOCX 三类结果；工程自动核对不替代人工练习。
+
 ## A0 学习内容
 
 - HTTP：能说明 GET /health、GET /、GET /api/status 的区别，以及 200、400、401、403 分别何时出现。
@@ -50,5 +63,6 @@
 - change_lock和_submission_lock都是程序内部的线程锁，分别保护两个环节：
   - submission_lock检查重复的扫描申请
   - change_lock是只允许一个线程进行scan_root()也就是真正的后台扫描操作 (观察文件，协调identity，更新数据库). 此lock在当前阶段是多余的，因为现在每次接单后只有一个扫描工作线程
-- 除了正式流程的扫描以及更改数据库意外，代码保留了A1第二步和第三步的独立检查功能，分别通过--metadata-only、--verify-content 主动调用。这两个功能分别用来检查根目录下文件的元数据和哈希值但不登记到数据库。
+- 除了正式流程的扫描以及更改数据库意外，代码保留了A1第二步和第三步的独立检查功能，分别通过--metadata-only、--verify-hash 主动调用。这两个功能分别用来检查根目录下文件的元数据和哈希值但不登记到数据库。
+- 从头到尾读了一遍实际正常扫描流程会经过的全部代码，理解了jobManager把扫描任务分成submit和run两项，submit是接单并告诉前端接单成功，submit函数内部会调用run来进行实际扫描，但并不会等待扫描完毕才给前端返回任务编号。扫描是一条持changelock的独立的线程，通过self._worker.submit(self._run, scan_id, root_id)来开启。实际扫描会获取旧数据以及列举新数据，然后通过校验和对比来最终形成报告并存进数据库，前端不断 (每隔500ms) get后端job表来获取信息
 

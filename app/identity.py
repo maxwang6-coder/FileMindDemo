@@ -113,6 +113,10 @@ def plan_identity_changes(root_id: str, existing: list[dict], observations: list
         row.update(relpath=item['relpath'], dev=item['st_dev'], ino=item['st_ino'],
                    size=item['size'], mtime_ns=item['mtime_ns'], ctime_ns=item['ctime_ns'],
                    sha256=item['sha256'])
+        # 仅 ctime 变化不触发数据库更新或重新解析，沿用上次登记值；其他真实变化仍刷新元数据。
+        if action == 'unchanged' and all(value == previous[key] for key, value in row.items()
+                                          if key != 'ctime_ns'):
+            row['ctime_ns'] = previous['ctime_ns']
         if action == 'unchanged' and row != previous:
             action = 'metadata_updated'
         # 5.6 保存待写完整行和便于展示的动作摘要，累计本次处理数量，尚不执行 SQL。

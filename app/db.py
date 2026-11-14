@@ -1,8 +1,9 @@
-"""A1 数据库结构、已知版本迁移与短事务操作。"""
+"""A1/A2 数据库结构、已知版本迁移、文件身份与当前正文的短事务操作。"""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import re
 import sqlite3
 
@@ -11,9 +12,60 @@ from app.paths import checked_directory, validate_data_root
 
 
 DB_NAME = 'filemind.sqlite3'
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # 字段中文说明使用 SQL 注释；SQLite 没有独立的列 COMMENT 元数据。
 # 修改注释不升级结构版本，也不会给已有数据库自动补写建表文本中的注释。
+CONTENT_SCHEMA = (
+    '''CREATE TABLE chunks (
+        -- 由 file_id、content_rev、seq 确定的 UUID；同版本重复解析不生成新编号。
+        id TEXT PRIMARY KEY,
+        -- 所属文件身份；删除应用文件记录时级联删除派生正文，不影响源文件。
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        -- 正文所属内容版本；读取时必须等于 files.content_rev。
+        content_rev INTEGER NOT NULL CHECK(content_rev > 0),
+        -- 全文件文本块序号，从 0 开始；同文件同版本不能重复。
+        seq INTEGER NOT NULL CHECK(seq >= 0),
+        -- 解析器来源块的序号，从 0 开始；一页可以产生多个检索块。
+        block_seq INTEGER NOT NULL CHECK(block_seq >= 0),
+        -- 逐字提取的原文切片，用作展示和引用，不放入扫描报告或历史日志。
+        text TEXT NOT NULL,
+        -- 统一换行和 NFC 的检索副本，不能用它的下标截取原文。
+        normalized_text TEXT NOT NULL,
+        -- PDF 实际页序、DOCX 段落/表格坐标或 TXT 行号的 JSON，不含绝对路径。
+        locator_json TEXT NOT NULL,
+        -- 在来源块原文中的左闭右开字符区间；不是 UTF-8 字节位置。
+        start_char INTEGER NOT NULL CHECK(start_char >= 0),
+        end_char INTEGER NOT NULL CHECK(end_char > start_char),
+        -- 解析/切块规则版本；规则升级后不可混用旧结果。
+        parser_version TEXT NOT NULL,
+        -- 本次正文完成入库的 ISO 8601 UTC 时间。
+        indexed_at TEXT NOT NULL,
+        UNIQUE(file_id,content_rev,seq)
+    )''',
+    '''CREATE TABLE parse_attempts (
+        -- 一次文件解析尝试的 UUID；只留诊断元数据，不保存历史全文。
+        id TEXT PRIMARY KEY,
+        -- 关联的文件身份与本次观察到的内容版本、稳定哈希。
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        content_rev INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        parser_version TEXT NOT NULL,
+        -- ready/failed/unsupported/unstable：本次解析的结构化结果。
+        status TEXT NOT NULL CHECK(status IN ('ready','failed','unsupported','unstable')),
+        error_code TEXT,
+        -- 原异常类名，不保存可能包含私人正文或绝对路径的异常消息。
+        exception_type TEXT,
+        -- 本次成功取得的来源块数、生成的检索块数；失败不产生可用正文块。
+        block_count INTEGER NOT NULL,
+        chunk_count INTEGER NOT NULL,
+        -- 单文件处理的开始和结束时间，ISO 8601 UTC。
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL
+    )''',
+    'CREATE INDEX parse_attempts_file ON parse_attempts(file_id,finished_at)',
+    # 实际执行阶段 queued/hashing/parsing/committing；终态进度由 jobs.state 推导。
+    "ALTER TABLE jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'queued'",
+)
 SCAN_SCHEMA = (
     '''CREATE TABLE jobs (
         -- 任务唯一编号，当前由 UUID 生成；不是前端提交的幂等申请编号。
@@ -30,6 +82,7 @@ SCAN_SCHEMA = (
         -- 错误原因，正常完整成功为 NULL；此列无枚举约束，当前写入值如下：
         -- partial_scan=部分范围或文件失败；service_restarted=重启遗留任务中断；
         -- worker_unavailable=线程池无法接单；max_files_exceeded=候选数量超限；
+        -- max_chunks_exceeded=全库正文块超限，文件与正文计划均未应用；
         -- invalid_scan_configuration=扫描配置或输入校验失败；database_error=数据库异常；
         -- source_unavailable=来源访问异常；scan_state_changed=来源、授权或快照变化；
         -- scan_aborted=其他扫描异常。单文件具体错误另见 result_json.errors。
@@ -86,6 +139,7 @@ SCHEMA = (
         -- 文件内容修改时间，纳秒整数；用于读取稳定性检查，不是扫描时间。
         mtime_ns INTEGER NOT NULL,
         -- 文件状态变化时间，纳秒整数；当前 Mac/Unix 语义下不是创建时间。
+        -- 仅记录观察值，不参与来源指纹；只有其他登记字段变化时才随记录刷新。
         ctime_ns INTEGER NOT NULL,
         -- 稳定读取后计算的 SHA256；初次未取得哈希时为 NULL。
         -- 故障旧记录可保留历史哈希，不能绕过 status 将其当作当前可用内容。
@@ -94,8 +148,9 @@ SCHEMA = (
         content_rev INTEGER NOT NULL DEFAULT 1,
         -- 路径版本，默认 1；确认改名且保留身份时递增。
         path_rev INTEGER NOT NULL DEFAULT 1,
-        -- discovered=已发现，尚未完成正文处理；parsing=正文解析中（后续阶段预留）；
-        -- ready=正文处理完成、可供检索使用（后续阶段预留）；
+        -- discovered=已发现，尚未完成正文处理；parsing=保留的解析中状态值；
+        -- A2 不提前单独提交 parsing，实际进行阶段保存在 jobs.phase。
+        -- ready=正文处理完成，当前正文读取仍须核验授权、版本与源指纹；
         -- stale=内容已变，旧正文或索引需更新；missing=完整枚举并复核后确认缺失；
         -- unavailable=本次无法观察或不再符合扫描边界，不能当作删除；
         -- unsupported=当前不能处理，A1 用于单文件大小超限；failed=文件读取失败；
@@ -190,7 +245,14 @@ def initialize_database(configuration: Settings, *, root_id: str = 'demo') -> Pa
             for statement in SCAN_SCHEMA:
                 db.execute(statement)
             db.execute('PRAGMA user_version=2')
-        elif version != SCHEMA_VERSION:
+            version = 2
+        if version == 2:
+            # A2 仅增加派生块、诊断记录与真实处理阶段，不重建已有文件身份。
+            for statement in CONTENT_SCHEMA:
+                db.execute(statement)
+            db.execute('PRAGMA user_version=3')
+            version = 3
+        if version != SCHEMA_VERSION:
             raise ValueError(f'Unsupported database version: {version}')
         if configuration.ROOT_PATH is not None:
             # 4. 只有当前本机明确授权根时才登记，检查重叠和编号换绑后返回数据库位置。
@@ -203,16 +265,13 @@ def check_existing_database(data_dir: Path):
     path = _database_path(data_dir)
     if not path.exists():
         return
-    connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
-    try:
+    with read_database(data_dir) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version == 1:
-            connection.close()
-            initialize_database(Settings(DATA_DIR=data_dir))
-        elif version != SCHEMA_VERSION:
-            raise ValueError(f'Unsupported database version: {version}')
-    finally:
-        connection.close()
+    # 读连接关闭后才迁移，连接生命周期统一交给 read_database 管理。
+    if version in (1, 2):
+        initialize_database(Settings(DATA_DIR=data_dir))
+    elif version != SCHEMA_VERSION:
+        raise ValueError(f'Unsupported database version: {version}')
 
 
 # 核对根登记与当前本机授权的路径、设备号和启用状态，返回可访问的根。
@@ -223,16 +282,12 @@ def get_registered_root(configuration: Settings, root_id: str) -> Path:
     path = _database_path(configuration.DATA_DIR)
     if not path.is_file():
         raise ValueError('Initialize the database and register the root first')
-    connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
-    connection.row_factory = sqlite3.Row
-    try:
+    with read_database(configuration.DATA_DIR) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
         if version != SCHEMA_VERSION:
             raise ValueError(f'Unsupported database version: {version}')
         row = connection.execute('SELECT path, dev, enabled FROM roots WHERE id=?',
                                  (root_id,)).fetchone()
-    finally:
-        connection.close()
     if row is None:
         raise ValueError('Unknown root_id; register it through the local CLI first')
     if not row['enabled']:
@@ -246,13 +301,9 @@ def get_registered_root(configuration: Settings, root_id: str) -> Path:
 
 # 读取指定根的全部文件登记，作为本次身份协调的旧记录快照。
 def read_file_records(data_dir: Path, root_id: str) -> list[dict]:
-    connection = sqlite3.connect(_database_path(data_dir).as_uri() + '?mode=ro', uri=True)
-    connection.row_factory = sqlite3.Row
-    try:
+    with read_database(data_dir) as connection:
         return [dict(row) for row in connection.execute(
             'SELECT * FROM files WHERE root_id=? ORDER BY id', (root_id,))]
-    finally:
-        connection.close()
 
 
 # 核对旧记录未被并发修改后，在当前事务中应用文件新增、更新与缺失状态。
@@ -282,3 +333,73 @@ def apply_file_records(db: sqlite3.Connection, root_id: str, *, records: list[di
             # 列名来自固定常量，文件值通过参数绑定，不把用户内容拼成 SQL 代码。
             db.execute(f'UPDATE files SET {",".join(name+"=?" for name in update_columns)} WHERE root_id=? AND id=?',
                        (*[row[name] for name in update_columns], root_id, row['id']))
+
+
+# 在文件协调所在事务中替换整份正文并保存诊断；不把旧版本或非 ready 文本留在当前块表。
+# 调用方必须先 apply_file_records，提交与回滚由同一外层事务负责。
+def apply_content_records(db: sqlite3.Connection, parsed: list[dict], *, max_chunks: int | None = None):
+    from app.parse import PARSER_VERSION
+    # 1. 即使本次只扫描不解析，内容变更、缺失和不可用也必须清除旧派生正文。
+    db.execute('''DELETE FROM chunks WHERE NOT EXISTS (
+        SELECT 1 FROM files f WHERE f.id=chunks.file_id AND f.status='ready'
+        AND f.content_rev=chunks.content_rev)''')
+    indexed_at = utc_now()
+    # 2. 按文件整份替换；失败结果也删旧块，但只写无正文的诊断记录。
+    for item in parsed:
+        db.execute('DELETE FROM chunks WHERE file_id=?', (item['file_id'],))
+        for chunk in item['chunks']:
+            db.execute('''INSERT INTO chunks
+                (id,file_id,content_rev,seq,block_seq,text,normalized_text,locator_json,
+                 start_char,end_char,parser_version,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (chunk.id, chunk.file_id, chunk.content_rev, chunk.seq, chunk.block_seq,
+                 chunk.text, chunk.normalized_text, json.dumps(chunk.locator, ensure_ascii=False),
+                 chunk.start_char, chunk.end_char, PARSER_VERSION, indexed_at))
+        db.execute('''INSERT INTO parse_attempts
+            (id,file_id,content_rev,sha256,parser_version,status,error_code,exception_type,
+             block_count,chunk_count,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (item['id'], item['file_id'], item['content_rev'], item['sha256'], PARSER_VERSION,
+             item['status'], item['error_code'], item['exception_type'], item['block_count'],
+             len(item['chunks']), item['started_at'], item['finished_at']))
+    # 3. 提交事务内再次检查全库总量，避免准备阶段之后其他根的变化绕过上限。
+    if max_chunks is not None and db.execute('SELECT count(*) FROM chunks').fetchone()[0] > max_chunks:
+        raise ValueError('MAX_CHUNKS exceeded; entire scan aborted')
+
+
+# 读取指定文件的当前原文块；复核本机授权、文件状态/版本与源文件指纹，拒绝历史或失效证据。
+# 这是 A2 内部读取函数，尚未提供 A3 搜索或预览 HTTP 接口。
+def read_current_chunks(configuration: Settings, file_id: str) -> list[dict]:
+    from app.parse import PARSER_VERSION
+    from app.scan import _metadata, _open_hash_source, _signature, FileMetadata
+    import os
+    import stat
+    # 1. ID 只用于数据库查找；调用者不能通过此接口提供任意磁盘路径。
+    with read_database(configuration.DATA_DIR) as db:
+        row = db.execute('SELECT * FROM files WHERE id=?', (file_id,)).fetchone()
+    if row is None:
+        return []
+    root = get_registered_root(configuration, row['root_id'])
+    if row['status'] != 'ready':
+        return []
+    expected = FileMetadata(row['relpath'], row['size'], row['mtime_ns'], row['ctime_ns'], row['dev'], row['ino'])
+    try:
+        # 2. 返回正文前核对磁盘对象仍是这个版本；不把数据库 ready 当作永久有效的证明。
+        with _open_hash_source(root, row['relpath']) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or _signature(_metadata(row['relpath'], info)) != _signature(expected):
+                return []
+        with read_database(configuration.DATA_DIR) as db:
+            current = db.execute('SELECT * FROM files WHERE id=?', (file_id,)).fetchone()
+            if current is None or dict(current) != dict(row):
+                return []
+            blocks = db.execute('''SELECT c.* FROM chunks c JOIN files f ON f.id=c.file_id
+                WHERE c.file_id=? AND f.status='ready' AND c.content_rev=f.content_rev
+                AND c.parser_version=? ORDER BY c.seq''', (file_id, PARSER_VERSION)).fetchall()
+        # 3. 读取完成后再复核授权与源路径；未来外部变化仍需下一次调用重新检查。
+        get_registered_root(configuration, row['root_id'])
+        with _open_hash_source(root, row['relpath']) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or _signature(_metadata(row['relpath'], info)) != _signature(expected):
+                return []
+    except (OSError, ValueError):
+        return []
+    return [{**dict(block), 'locator': json.loads(block['locator_json'])} for block in blocks]

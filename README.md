@@ -2,7 +2,7 @@
 
 本机运行的个人文件检索与整理助手，依据《个人文件检索找回与整理助手开发手册》逐阶段开发。
 
-当前实现 A0（本地安全入口）和 A1 五步（数据库、自写样例、目录边界、稳定哈希、身份协调、范围故障处理、扫描报告与页面）。解析、搜索、定时扫描、真实模型、整理与恢复尚未实现。浏览器人工点击验收和用户独立练习仍待记录。
+当前实现 A0（本地安全入口）、A1 五步（安全扫描、身份协调、范围故障处理与报告）和 A2（TXT/MD、PDF、DOCX 正文解析、可追溯分块、子进程超时隔离与版本切换）。搜索、定时扫描、真实模型、整理与恢复尚未实现。浏览器人工点击验收和用户独立练习仍待记录。
 
 ## 环境与首次安装
 
@@ -45,11 +45,11 @@ CLI 默认 `--phase B` 表示关闭重载的启动限制，不表示项目进入
 
 ## 配置与数据范围
 
-没有本机配置时，默认 DATA_DIR 为仓库的 `data`，ROOT_PATH 未授权、云关闭、Mock、只读、最多 500 文件。A0 不会扫描资料；配置上限不代表扫描已经实现。
+没有本机配置时，默认 DATA_DIR 为仓库的 `data`，ROOT_PATH 未授权、云关闭、Mock、只读、最多 500 文件。启动服务不自动扫描；由本机 CLI 或鉴权后的网页明确发起扫描。
 
 需要本机配置时，将 [配置模板](config.local.example.toml)复制为根目录的 `config.local.toml`，填写本机值。授权 ROOT_PATH 也可使用项目 CLI 的 `--root-path`。本机配置不提交 Git；不要在公开说明、截图或日志中填写真实个人路径。
 
-DATA_DIR 保存程序数据，ROOT_PATH 指向允许读取的资料；两者必须分开。本机配置与数据库根登记已拒绝 DATA_DIR 位于资料根内、根路径或祖先包含符号链接。目录遍历基础跳过链接、排除目录与跨设备子目录；文件级扫描检查尚待实现。
+DATA_DIR 保存程序数据，ROOT_PATH 指向允许读取的资料；两者必须分开。本机配置与数据库根登记已拒绝 DATA_DIR 位于资料根内、根路径或祖先包含符号链接。目录遍历跳过链接、排除目录与跨设备子目录；文件读取逐层不跟随链接，检查设备号、普通文件、稳定指纹与哈希，正文解析使用通过校验的应用快照。
 
 当前不读取 `.env` 授权目录；真实模型和密钥加载尚未接入，无需为 A0 填写 API key。
 
@@ -62,6 +62,9 @@ FastAPI 提供 Vite 构建后的 HTML、JavaScript 和 CSS，浏览器执行 Vue
 | `GET /` | 无需 token，仍校验 Host/Origin | 页面及只读、模型模式标签 |
 | `GET /health` | 无需 token，仍校验 Host/Origin | `status`、`version` |
 | `GET /api/status` | Bearer token | 会话状态及允许公开的模式字段 |
+| `POST /api/scans` | Bearer 与 Idempotency-Key | root_id 与 verify_content；202 job_id，默认解析正文 |
+| `GET /api/jobs/{id}` | Bearer token | 实际阶段、计数、错误与无正文报告 |
+| `GET /api/scans/latest/{root_id}` | Bearer token | 当前授权根最近任务，不启动扫描 |
 
 首页和 API 不返回真实资料根或模型密钥。所有 `/api` 路由要求 token。使用精确地址 `127.0.0.1:8765`，不要替换为 `localhost` 或其他端口。
 
@@ -82,7 +85,7 @@ sh scripts/frontend.sh run build
 .venv/bin/python -m pytest -q
 ```
 
-现有测试覆盖鉴权、Host/Origin、公开页面和进程锁；测试使用临时数据目录，不代表后续检索或整理功能已验收。测试结果必须以实际运行输出为准。
+现有测试覆盖鉴权、Host/Origin、公开页面、进程锁、安全扫描、身份与版本、正文解析、引用分块、超时回收和事务回滚。测试使用临时数据目录，不代表用户已独立掌握或后续搜索/整理已验收。测试结果必须以实际运行输出为准。
 
 ## 修改代码后的 Git 保存与上传
 
@@ -172,7 +175,8 @@ git log -5 --oneline
 - [开发守则](AGENTS.md)：AI 协作与安全约束。
 - [项目规格](docs/spec.md)：当前行为、阶段范围及验收。
 - [设计决策](docs/decisions.md)：实现选择及与手册的差异。
-- [数据库字段说明](app/db.py)：四张现有表的建表 SQL 均有中文字段注释，包含状态全部允许值及含义。SQLite 无独立列 COMMENT，这些注释不会自动显示在已有数据库查看器的字段备注栏。
+- [数据库字段说明](app/db.py)：当前六张表，schema 3；包括文件、扫描任务、正文块与无全文的解析诊断。SQLite 无独立列 COMMENT，源码 SQL 注释不会自动显示在数据库查看器的字段备注栏。
+- [A2 实现与入门解释](<docs/A2 Steps.md>)：从原文件到正文块的流程、核心函数、失败状态、测试与限制。
 - [本机会话说明](docs/local-session.md)：启动、token 与进程锁细节。
 - [学习记录](docs/learning.md)与[失败案例](docs/badcases.md)：持续积累理解和可复现问题。
 
@@ -214,12 +218,14 @@ git log -5 --oneline
 ## A1 第三步：分块哈希与读取稳定性
 
 ```sh
-.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-content
+.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-hash
 ```
 
-本节的 `--verify-content` 和下文正式扫描都会读取源文件字节：按 1MiB 更新同一个 SHA256 状态，比较读取前后设备号、inode、大小、mtime_ns、ctime_ns，并复核路径当前仍指向同一文件。发现变化丢弃该次哈希，等待 1 秒重试一次；仍变化返回 unstable，sha256=null。
+本节的 `--verify-hash` 和下文正式扫描都会读取源文件字节：按 1MiB 更新同一个 SHA256 状态，比较读取前后设备号、inode、大小、mtime_ns，并复核路径当前仍指向同一文件。ctime/atime 不作为来源失效条件，仅 ctime 变化也不触发重复解析。发现其余指纹变化丢弃该次哈希，等待 1 秒重试一次；仍变化返回 unstable，sha256=null。
 
 结果模式为 content_hashes。stable 表示本次读取通过检查，不等于正文 ready；failed、unstable、too_large 均不提供可用哈希。只要有一个候选未稳定读取，complete=false，命令返回非零退出码，其他稳定结果仍保留供诊断。
+
+原哈希检查参数 `--verify-content` 已改名为 `--verify-hash`。A2 现在使用 `--verify-content` 扫描、解析并保存正文块；它会更新应用数据库，不是只读哈希检查别名。
 
 默认每文件上限 20MiB，超限明确返回 too_large，不截断后计算哈希。需要调整时本机命令可增加 `--max-file-mib 30`；输入必须为正整数。文件读取权限不变，不解析正文、不上传资料、不修改文件或数据库、不改变 UUID。读取后的未来修改仍需后续版本校验。
 
@@ -233,7 +239,7 @@ git log -5 --oneline
 
 `--sync` 自动进行稳定哈希检查，并更新应用 SQLite 的 files 表；第五步已支持按范围隔离故障。新文件分配 UUID；同路径保留编号，内容变化增加 content_rev；旧路径消失后，唯一设备号/inode/哈希匹配且无硬链接歧义时保留编号并增加 path_rev。相同内容副本有不同编号。确认消失的旧记录标 missing，保留历史，不删除源文件。
 
-`--metadata-only` 与 `--verify-content` 两种检查不更新文件记录。同步不会重写 manifest，也不会修改源文件；WRITE_ENABLED=false 不妨碍更新应用自己的登记簿。运行中的服务持有同一 DATA_DIR 锁时，先停止服务再运行此命令。
+`--metadata-only` 与 `--verify-hash` 两种检查不更新文件记录。同步不会重写 manifest，也不会修改源文件；WRITE_ENABLED=false 不妨碍更新应用自己的登记簿。运行中的服务持有同一 DATA_DIR 锁时，先停止服务再运行此命令。
 
 第四步的身份规则见 [A1 实现步骤：第四步](<docs/A1 Steps.md#step-4>)；故障隔离和默认命令已由第五步完善，见下文。启动后端不会自动扫描。
 
@@ -247,10 +253,28 @@ git log -5 --oneline
 .venv/bin/python -m app.main --config data/config.local.demo.toml --phase A --reload
 ```
 
-页面只可选已授权 root_id；点击“扫描目录”启动单后台 worker，显示候选/稳定/新增/修改/改名/缺失/不可用/失败计数、跳过与错误原因。一个目录不可读不影响其他目录；失败范围的旧记录 unavailable，只有成功完整枚举并复核消失才 missing。文件超限/读取失败/不稳定单独隐藏；MAX_FILES 总量超限或提交前状态变化整批不应用。
+页面只可选已授权 root_id；点击“扫描目录”启动单后台 worker。A2 页面还会解析正文，显示真实处理阶段、解析成功/失败/不支持及文本块计数。一个目录不可读不影响其他目录；失败范围的旧记录 unavailable，只有成功完整枚举并复核消失才 missing。文件超限/读取失败/不稳定单独隐藏；MAX_FILES 总量超限或提交前状态变化整批不应用。
 
 每次正式扫描保存 scan_id、UTC 起止时间、数量、错误码与报告，刷新页面可查看最近报告；服务重启不自动重放未完成任务。数据库迁移到 schema 2，保留 roots/files，新增 jobs/idempotency。旧 schema 1 会在服务启动、init_db 或正式扫描 CLI 持进程锁时迁移；未知版本仍拒绝，不重置数据。
 
-正式扫描 JSON 的 mode=root_scan；部分成功 complete=false、applied=true，CLI 非零退出，已成功范围的结果仍保存。完全中止 applied=false。正式命令、页面与文件身份集成测试统一调用 scan_root；第四步旧同步入口及报告类型已删除。详见 [A1 实现步骤：第五步与验收](<docs/A1 Steps.md#step-5>)。
+正式扫描 JSON 的 mode=root_scan；部分成功 complete=false、applied=true，CLI 非零退出，已成功范围的结果仍保存。完全中止 applied=false。正式命令、页面与文件身份集成测试统一调用 scan_root；第四步旧同步入口及报告类型已删除。详见 [A1 实现步骤：第五步与验收](<docs/A1 Steps.md#step-5>)。A1 历史 schema 2 已由 A2 的已知迁移升级到 schema 3，保留原文件与扫描报告。
+
+## A2：正文解析与引用位置
+
+在本机终端先停止持有相同 DATA_DIR 的服务，再执行：
+
+```sh
+.venv/bin/python -m scripts.scan --config data/config.local.demo.toml --root-id demo --verify-content
+```
+
+该命令先做正式扫描和稳定 SHA256，再通过安全临时快照逐个启动解析子进程。TXT/MD 严格支持 UTF-8/BOM，PDF 只提取文本层，DOCX 按正文顺序提取段落和表格单元格。目标每块 800 字符、重叠 120，不跨来源块拼接；原文、规范化文本、页序或段落/表格位置分别保存。成功文件为 ready；错误文件无当前正文，其他健康文件继续处理。
+
+解析副本和子进程结果位于项目根的 `temp/parse-*/`，不再放在 DATA_DIR。`temp/` 按需创建，已排除 Git 和扫描，不对外作为静态文件提供。正常、失败或超时结束后清理本次子目录，保留空的 temp 根目录和其他既有内容；不自动清除旧 DATA_DIR 残留副本。临时目录不能是符号链接，也不能放在当前资料授权根内。该调整只分离存储位置，不提供操作系统权限沙箱。
+
+样例中 empty.pdf 和 broken.pdf 是有意准备的失败资料，因此解析整个样例集预期为 `complete=false, applied=true`，CLI 退出码 1；报告应显示 11 个正文成功文件、13 个文本块，以及空文本与损坏 PDF 的不同错误。该结果不代表用户已经人工验收。
+
+网页点击“扫描目录”发送 `verify_content=true`，执行相同正文流程；API 显式 false 只扫描。CLI 默认/`--sync` 仍只同步文件登记，`--verify-hash` 与 `--metadata-only` 仍不写库。启动不自动扫描。
+
+解析上限可在本机 TOML 配置：`MAX_PDF_PAGES=200`、`MAX_TEXT_CHARS=200000`、`MAX_CHUNKS=20000`（全库）、`MAX_DOCX_UNCOMPRESSED_MIB=64`、`PARSE_TIMEOUT_SECONDS=30`。修改服务配置后重启；单文件字节上限继续使用 CLI 的 `--max-file-mib`，默认 20MiB。超限明确报错，不截断为成功。没有 OCR、搜索接口或全文预览页面；完整解释见 [A2 实现步骤](<docs/A2 Steps.md>)。
 
 公开仓库仅放源码、自写样例与脱敏结果。真实资料、密钥、数据库、缓存和运行日志保留本机；Git 提交前检查暂存差异。文件操作日志不等于备份，未来 B 阶段也必须先使用测试副本。

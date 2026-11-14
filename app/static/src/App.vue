@@ -40,12 +40,28 @@ const reasonLabels = {
   invalid_scan_configuration: '扫描配置无效', database_error: '数据库操作失败，本批已回滚',
   source_unavailable: '来源无法访问，本批未应用', scan_state_changed: '扫描期间来源或登记状态变化，请重试',
   scan_aborted: '扫描中止，本批未应用', partial_scan: '部分扫描未成功', service_restarted: '服务重启，任务已中断',
+  unsupported_encoding: '编码不支持，仅接受 UTF-8 或 UTF-8 BOM', empty_text: '没有可提取的正文',
+  pdf_no_text: 'PDF 没有可提取文字，尚未支持正文检索（可能是扫描件）',
+  encrypted_pdf: 'PDF 已加密，尚不支持正文解析', encrypted_docx: 'DOCX 已加密，尚不支持正文解析',
+  corrupt_pdf: 'PDF 损坏或格式无效', corrupt_docx: 'DOCX 损坏或格式无效',
+  pdf_too_many_pages: 'PDF 超过本机页数上限', text_too_large: '提取文字超过本机字符上限',
+  docx_expanded_too_large: 'DOCX 解压规模超过本机上限',
+  parse_timeout: '正文解析超时，已终止解析进程，可重新扫描重试',
+  parse_worker_crashed: '解析进程异常退出，可重新扫描重试',
+  parse_worker_start_failed: '解析进程无法启动', parse_worker_invalid_result: '解析结果不完整或格式无效',
+  parse_failed: '正文解析失败，可重新扫描重试', source_changed: '源文件已变化，本次正文不可用',
+  unsupported_extension: '文档类型不支持', max_chunks_exceeded: '文本块总量超过本机上限，本批未应用',
 }
 const countLabels = {
   scanned: '候选文件', stable: '稳定读取', added: '新增身份', initialized: '首次补哈希',
   modified: '内容更新', renamed: '确认改名', metadata_updated: '元数据更新',
   unchanged: '未变化', missing: '确认缺失', unavailable: '暂不可用', failed: '读取失败', skipped: '跳过项',
+  parsed: '正文解析成功', parse_failed: '正文解析失败', unsupported: '正文不支持', chunks: '本次生成文本块',
+  reused: '复用正文文件', reused_chunks: '复用文本块',
 }
+const contentLabels = { ready: '正文可用', failed: '解析失败', unsupported: '正文不支持', unstable: '来源不稳定' }
+const phaseLabels = { queued: '等待扫描', hashing: '正在检查目录与稳定哈希',
+  parsing: '正在提取正文与记录引用位置', committing: '正在保存正文与扫描结果' }
 
 // 清除页面凭证、报告和待确认申请，取消页面请求与轮询，不取消已受理的后台任务。
 function clearSession() {
@@ -96,7 +112,6 @@ async function connect() {
     const status = await response.json()
     if (status.authenticated !== true) throw new Error('authentication failed')
     if (activeRequest !== controller) return
-    sessionToken = candidate
     connected.value = true
     roots.value = status.roots || []
     selectedRoot.value = roots.value[0]?.id || ''
@@ -131,7 +146,7 @@ async function scanFetch(path, options = {}) {
 function showJob(value) {
   job.value = value
   scanning.value = value && ['queued', 'running'].includes(value.state)
-  const labels = { queued: '等待扫描', running: '正在扫描，完成后显示实际计数',
+  const labels = { queued: '等待扫描', running: phaseLabels[value?.progress] || '正在扫描，完成后显示实际计数',
     succeeded: value?.result?.complete ? '扫描完成' : '扫描结束，部分范围或文件未成功',
     failed: '扫描中止，未应用本批文件更新', interrupted: '上次扫描被中断，请重新扫描' }
   scanMessage.value = value ? labels[value.state] : '尚无扫描记录'
@@ -176,7 +191,6 @@ async function startScan() {
   scanController?.abort()
   scanController = new AbortController()
   // 2. 新申请生成编号；结果不确定的同一根申请保留旧编号供安全重试。
-  // 上次提交是否成功尚不明确时复用原申请编号，避免网络重试创建第二个任务。
   if (!pendingKey || pendingRoot !== selectedRoot.value) {
     pendingKey = crypto.randomUUID()
     pendingRoot = selectedRoot.value
@@ -190,8 +204,7 @@ async function startScan() {
     // 4. 收到任务编号后清除待确认申请，先显示等待状态，再由 showJob 安排真实状态查询。
     pendingKey = null
     pendingRoot = null
-    job.value = { id: result.job_id, state: 'queued' }
-    showJob(job.value)
+    showJob({ id: result.job_id, state: 'queued' })
   } catch {
     // 5. 未收到明确受理结果时不丢弃申请编号；页面提示刷新报告或用原编号重试。
     if (connected.value && epoch === sessionEpoch) scanMessage.value = '提交失败或状态未知，请刷新报告；重试会复用本次请求编号。'
@@ -257,7 +270,7 @@ onBeforeUnmount(() => {
     </ElCard>
     <ElCard v-if="connected" class="scan-card" shadow="never">
       <div class="card-heading"><h2>扫描授权资料</h2></div>
-      <p class="hint">只读取本机已授权目录；不会修改资料，也不会调用模型。</p>
+      <p class="hint">读取本机已授权目录中的文档正文，保存可追溯的本机文本片段；不会修改资料，也不会调用模型。</p>
       <p v-if="!roots.length">没有可用的授权根。请在本机 TOML 或 CLI 配置并登记目录后重启服务。</p>
       <template v-else>
         <div class="scan-actions">
@@ -283,6 +296,11 @@ onBeforeUnmount(() => {
             <h3>未成功项</h3>
             <p v-if="!job.result.errors.length">没有错误。</p>
             <ul v-else><li v-for="(item, index) in job.result.errors" :key="index">{{ item.relpath || '授权根' }}：{{ reasonLabels[item.error_code] || item.error_code }}</li></ul>
+            <template v-if="job.result.content">
+              <h3>正文处理结果</h3>
+              <ul><li v-for="item in job.result.content.results" :key="item.file_id">{{ item.relpath }}：{{ contentLabels[item.status] || item.status }}，{{ item.chunk_count }} 个文本块</li></ul>
+              <p class="hint">超出解析限制时可在本机配置中调整上限，重启服务后重新扫描。扫描件暂不做文字识别。</p>
+            </template>
             <p class="hint">暂不可用和读取失败的文件不会作为可用内容；确认缺失只改变登记状态，不删除原文件。</p>
           </template>
         </template>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import tomllib
 from typing import Sequence
@@ -23,6 +24,11 @@ class Settings:
     MODEL_PROVIDER: str = "mock"
     WRITE_ENABLED: bool = False
     MAX_FILES: int = 500
+    MAX_PDF_PAGES: int = 200
+    MAX_TEXT_CHARS: int = 200_000
+    MAX_CHUNKS: int = 20_000
+    MAX_DOCX_UNCOMPRESSED_MIB: int = 64
+    PARSE_TIMEOUT_SECONDS: float = 30
 
 # 按指定基准目录解析配置路径，并检查目录及祖先是否合规。
 def _directory(value: object, base: Path, name: str, *, required: bool) -> Path:
@@ -56,9 +62,15 @@ def load_settings(argv: Sequence[str] = ()) -> Settings:
     for name in ("CLOUD_ENABLED", "WRITE_ENABLED"):
         if name in values and type(values[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
-    maximum = values.get("MAX_FILES", 500)
-    if type(maximum) is not int or maximum <= 0:
-        raise ValueError("MAX_FILES must be a positive integer")
+    for name in ('MAX_FILES', 'MAX_PDF_PAGES', 'MAX_TEXT_CHARS', 'MAX_CHUNKS',
+                 'MAX_DOCX_UNCOMPRESSED_MIB'):
+        value = values.get(name, Settings.__dataclass_fields__[name].default)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f'{name} must be a positive integer')
+    timeout = values.get('PARSE_TIMEOUT_SECONDS', 30)
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError('PARSE_TIMEOUT_SECONDS must be a finite positive number')
     provider = values.get("MODEL_PROVIDER", "mock")
     if not isinstance(provider, str) or not provider.strip():
         raise ValueError("MODEL_PROVIDER must be a non-empty string")

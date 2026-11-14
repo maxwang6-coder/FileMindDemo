@@ -1,4 +1,4 @@
-"""A1 接口只接收已登记根编号，不接受浏览器提供的磁盘路径。"""
+"""A1/A2 扫描接口只接收已登记根编号，不接受浏览器提供的磁盘路径。"""
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 

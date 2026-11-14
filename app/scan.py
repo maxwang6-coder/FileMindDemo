@@ -1,4 +1,4 @@
-"""A1 元数据与哈希检查、文件身份协调和范围扫描；始终只读源资料。"""
+"""A1/A2 安全扫描、身份协调和可选正文解析；始终只读源资料。"""
 
 from collections import Counter
 from contextlib import contextmanager, nullcontext
@@ -13,9 +13,10 @@ import time
 from uuid import uuid4
 
 from app.config import Settings
-from app.db import apply_file_records, database_session, get_registered_root, read_file_records, utc_now
+from app.db import (apply_content_records, apply_file_records, database_session,
+                    get_registered_root, read_database, read_file_records, utc_now)
 from app.identity import plan_identity_changes
-from app.paths import checked_directory
+from app.paths import checked_directory, is_parse_temp_path
 from app.process_lock import data_directory_lock
 
 
@@ -30,9 +31,9 @@ MAX_HASH_BYTES = 20 * 1024 * 1024
 HASH_RETRY_DELAY_SECONDS = 1.0
 
 
-# 根据名称和后缀判断是否属于隐藏项、依赖目录、应用包或常见云目录。
+# 按名称、后缀及应用临时目录位置排除扫描范围，避免把解析副本再次当成资料。
 def _excluded(path: Path) -> bool:
-    return (path.name.startswith('.') or path.name in EXCLUDED_NAMES
+    return (is_parse_temp_path(path) or path.name.startswith('.') or path.name in EXCLUDED_NAMES
             or path.name.lower().startswith('onedrive - ')
             or path.name.lower().endswith(EXCLUDED_SUFFIXES))
 
@@ -117,10 +118,7 @@ def collect_file_metadata(configuration: Settings, root_id: str) -> MetadataRepo
                     continue
                 if len(files) >= configuration.MAX_FILES:
                     raise ValueError('MAX_FILES exceeded; collection aborted without DB changes')
-                files.append(FileMetadata(
-                    relpath=path.relative_to(root).as_posix(), size=info.st_size,
-                    mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns,
-                    st_dev=info.st_dev, st_ino=info.st_ino))
+                files.append(_metadata(path.relative_to(root).as_posix(), info))
     return MetadataReport(root_id=root_id, files=files, skipped=dict(skipped))
 
 
@@ -156,9 +154,10 @@ def _metadata(relpath: str, info: os.stat_result) -> FileMetadata:
                         st_dev=info.st_dev, st_ino=info.st_ino)
 
 
-# 提取设备号、inode、大小和时间，组成检测文件变化的比较签名。
+# 提取设备号、inode、大小和修改时间，供所有来源稳定性及正文有效性检查共用。
+# ctime 仅作观察元数据保存，属性变化不能单独使正文失效；atime 也不参与比较。
 def _signature(info: FileMetadata) -> tuple:
-    return (info.st_dev, info.st_ino, info.size, info.mtime_ns, info.ctime_ns)
+    return (info.st_dev, info.st_ino, info.size, info.mtime_ns)
 
 
 # 通过逐层不跟随链接的描述符只读打开文件，供后续身份和内容校验。
@@ -168,7 +167,7 @@ def _open_hash_source(root: Path, relpath: str):
     relative = Path(relpath)
     if relative.is_absolute() or not relative.parts or '..' in relative.parts:
         raise PermissionError('Invalid relative source path')
-    if any(_excluded(Path(part)) for part in relative.parts):
+    if _excluded(root / relative) or any(_excluded(Path(part)) for part in relative.parts):
         raise PermissionError('Excluded source path')
     checked_directory(root)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -196,7 +195,6 @@ def _read_sha256(stream, *, max_bytes: int) -> tuple[str, int]:
             raise _FileTooLarge('File exceeded the configured byte limit while reading')
         digest.update(chunk)
     return digest.hexdigest(), total
-
 
 # 执行一次内容哈希，核对打开前后状态、读取字节数与路径当前指向。
 def _hash_once(root: Path, candidate: FileMetadata, *, max_bytes: int,
@@ -406,11 +404,12 @@ def _absent_in_complete_scope(relpath: str, directories: dict[str, set[str]]) ->
     return False
 
 
-# 统筹正式扫描、稳定哈希与身份协调，隔离范围故障并事务保存登记和报告。
+# 统筹正式扫描、稳定哈希、身份协调与可选正文解析，事务保存登记、新块和报告。
 # 独立调用默认自行取得进程锁；服务内已持锁且串行的工作线程才可关闭重复取锁。
 def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MAX_HASH_BYTES,
-              sleep=time.sleep, acquire_process_lock: bool = True, scan_id: str | None = None) -> dict:
-    from app.jobs import create_scan_job, start_scan_job, fail_scan_job, save_scan_result
+              sleep=time.sleep, acquire_process_lock: bool = True, scan_id: str | None = None,
+              verify_content: bool = False) -> dict:
+    from app.jobs import create_scan_job, start_scan_job, fail_scan_job, save_scan_result, set_scan_phase
 
     # 1. 校验当前根授权；独立 CLI 自行持进程锁，服务工作线程复用服务已持有的锁。
     get_registered_root(configuration, root_id)
@@ -427,8 +426,11 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
                 raise ValueError('The file byte limit must be a positive integer')
             if type(configuration.MAX_FILES) is not int or configuration.MAX_FILES <= 0:
                 raise ValueError('MAX_FILES must be a positive integer')
+            if type(verify_content) is not bool:
+                raise ValueError('verify_content must be a boolean')
             previous = read_file_records(configuration.DATA_DIR, root_id)
             # 4. 按目录收集候选和成功范围，再逐文件稳定哈希；失败文件不混入稳定身份输入。
+            set_scan_phase(configuration.DATA_DIR, scan_id, 'hashing')
             candidates, directories, skipped, errors = _enumerate_scan_scope(configuration, root)
             observations = [_hash_file(root, item, max_bytes=max_file_bytes, sleep=sleep)
                             for item in candidates]
@@ -470,40 +472,66 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
                 record = dict(old, status='unavailable')
                 records.append(record)
                 unavailable.append(old['relpath'])
-            # 10. 汇总正常动作、失败和跳过数量，组装同一份供持久保存与页面显示的报告。
+            # 10. 显式启用正文时复用未变化的有效块，其余文件解析快照；不提前切换数据库版本。
+            parsed = []
+            reused = {}
+            if verify_content:
+                set_scan_phase(configuration.DATA_DIR, scan_id, 'parsing')
+                unchanged_ids = {item.file_id for item in plan.changes if item.action == 'unchanged'}
+                parsed, reused = _prepare_content(configuration, root_id, stable, records,
+                                                  max_file_bytes, errors, unchanged_ids=unchanged_ids)
+            # 11. 汇总正常动作、失败和跳过数量；正文只入 chunks，不进入任务报告或日志。
             counts = dict(plan.counts, scanned=len(observations), stable=len(stable),
                           failed=len(failures), unavailable=len(unavailable),
                           skipped=sum(skipped.values()))
+            if verify_content:
+                counts.update(parsed=sum(item['status'] == 'ready' for item in parsed),
+                              parse_failed=sum(item['status'] in ('failed', 'unstable') for item in parsed),
+                              unsupported=sum(item['status'] == 'unsupported' for item in parsed),
+                              chunks=sum(len(item['chunks']) for item in parsed),
+                              reused=len(reused), reused_chunks=sum(reused.values()))
             if unavailable and not errors:
                 errors.append({'relpath': '', 'error_code': 'previous_paths_not_observable'})
+            # 解析可能改变最终状态；按 ID 建一次索引，报告逐文件直接取值，不反复遍历 records。
+            status_by_id = {row['id']: row['status'] for row in records}
             report = {'mode': 'root_scan', 'scan_id': scan_id, 'root_id': root_id,
-                      'verify_content': True,
+                      'verify_content': verify_content, 'verified_hashes': True,
                       'complete': not errors, 'applied': True, 'counts': counts,
                       'file_count': len(observations), 'skipped': skipped, 'errors': errors,
-                      'files': [asdict(item) for item in plan.changes],
+                      'files': [{**asdict(item), 'status': status_by_id[item.file_id]}
+                                for item in plan.changes],
                       'missing': [asdict(item) for item in plan.missing],
                       'unavailable': unavailable,
                       'failed_files': [asdict(item) for item in failures],
                       'completed_directories': sorted(directories)}
-            # 11. 提交前再次核对稳定来源、缺失路径与授权；若外部状态已变则整批停止。
+            if verify_content:
+                from app.parse import PARSER_VERSION
+                report['content'] = {'parser_version': PARSER_VERSION,
+                                     'results': [{key: value for key, value in item.items()
+                                                  if key not in ('chunks', 'id')}
+                                                 | {'chunk_count': len(item['chunks'])} for item in parsed]}
+            # 12. 提交前再次核对稳定来源、缺失路径与授权；若外部状态已变则整批停止。
             _validate_hash_observations(root, stable)
             for relpath in missing_paths:
                 if not _path_is_missing(root, relpath):
                     raise RuntimeError('Source changed before scan commit')
             get_registered_root(configuration, root_id)
-            # 12. 短事务内核验根与旧记录快照，文件更新和最终任务报告一起提交或回滚。
+            # 13. 短事务内核验根与旧记录快照，文件、正文、诊断与报告一起提交或回滚。
+            set_scan_phase(configuration.DATA_DIR, scan_id, 'committing')
             with database_session(configuration.DATA_DIR) as db:
                 grant = db.execute('SELECT path,dev,enabled FROM roots WHERE id=?', (root_id,)).fetchone()
                 if grant is None or not grant['enabled'] or grant['path'] != str(root) or grant['dev'] != root.stat().st_dev:
                     raise RuntimeError('Root authorization changed during scan')
                 apply_file_records(db, root_id, records=records,
                                    missing_ids=[item.file_id for item in plan.missing], previous=previous)
+                apply_content_records(db, parsed, max_chunks=configuration.MAX_CHUNKS if verify_content else None)
                 save_scan_result(db, scan_id, report)
             return report
         except Exception as error:
-            # 13. 全局异常不继续应用文件计划；保存结构化失败原因后向调用方报告错误。
+            # 14. 全局异常不继续应用文件计划；保存结构化失败原因后向调用方报告错误。
             if isinstance(error, ValueError):
-                code = 'max_files_exceeded' if 'MAX_FILES' in str(error) else 'invalid_scan_configuration'
+                code = ('max_files_exceeded' if 'MAX_FILES' in str(error) else
+                        'max_chunks_exceeded' if 'MAX_CHUNKS' in str(error) else 'invalid_scan_configuration')
             elif isinstance(error, sqlite3.Error):
                 code = 'database_error'
             elif isinstance(error, OSError):
@@ -514,3 +542,70 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
                 code = 'scan_aborted'
             fail_scan_job(configuration.DATA_DIR, scan_id, code)
             raise
+
+
+# 复用身份计划中完全未变化且正文完整的 ready 文件，其余稳定文件串行解析。
+# 复用不生成解析诊断，也不重写正文；保留块与新增块共同计入全库上限。
+# records 属于本次内存计划，只有外层复核来源并提交事务后才成为数据库当前状态。
+def _prepare_content(configuration, root_id, stable, records, max_file_bytes, errors, *, unchanged_ids):
+    from app.chunks import chunk_blocks
+    from app.parse import PARSER_VERSION, ParseError, ParseLimits, parse_file
+    limits = ParseLimits(max_file_bytes=max_file_bytes,
+                         max_pdf_pages=configuration.MAX_PDF_PAGES,
+                         max_text_chars=configuration.MAX_TEXT_CHARS,
+                         max_docx_uncompressed_bytes=configuration.MAX_DOCX_UNCOMPRESSED_MIB * 1024 * 1024)
+    if type(configuration.MAX_CHUNKS) is not int or configuration.MAX_CHUNKS <= 0:
+        raise ValueError('MAX_CHUNKS must be a positive integer')
+    by_path = {row['relpath']: row for row in records}
+    # 1. 仅查询正文元数据：块必须全部属于当前内容/解析器版本，序号连续且数量匹配成功诊断。
+    # 缺块、旧规则或只有 ready 标签都不能复用；不把正文全文读回内存。
+    with read_database(configuration.DATA_DIR) as db:
+        candidates = db.execute('''SELECT f.id, count(*) AS chunk_count
+            FROM files f JOIN chunks c ON c.file_id=f.id
+            WHERE f.root_id=? AND f.status='ready'
+            GROUP BY f.id
+            HAVING min(c.content_rev)=f.content_rev AND max(c.content_rev)=f.content_rev
+                AND min(c.parser_version)=? AND max(c.parser_version)=?
+                AND min(c.seq)=0 AND max(c.seq)=count(*)-1
+                AND count(*)=(SELECT a.chunk_count FROM parse_attempts a
+                    WHERE a.file_id=f.id AND a.content_rev=f.content_rev AND a.sha256=f.sha256
+                        AND a.parser_version=? AND a.status='ready'
+                    ORDER BY a.rowid DESC LIMIT 1)''',
+            (root_id, PARSER_VERSION, PARSER_VERSION, PARSER_VERSION)).fetchall()
+        reused = {row['id']: row['chunk_count'] for row in candidates if row['id'] in unchanged_ids}
+        # 2. 总量包含其他根的当前块和本次保留的块，全部复用时也不能绕过上限。
+        total = db.execute('''SELECT count(*) FROM chunks c JOIN files f ON f.id=c.file_id
+            WHERE f.root_id!=? AND f.status='ready' AND f.content_rev=c.content_rev''', (root_id,)).fetchone()[0]
+    total += sum(reused.values())
+    if total > configuration.MAX_CHUNKS:
+        raise ValueError('MAX_CHUNKS exceeded; entire scan aborted')
+    parsed = []
+    # 3. 在创建临时副本之前跳过复用文件；其余文件一次回收一个解析进程再处理下一个。
+    for observation in stable:
+        row = by_path[observation.relpath]
+        if row['id'] in reused:
+            continue
+        started_at = utc_now()
+        result = parse_file(configuration, root_id, observation, limits=limits,
+                            timeout=configuration.PARSE_TIMEOUT_SECONDS)
+        chunks = []
+        if result.status == 'ready':
+            try:
+                chunks = chunk_blocks(row['id'], row['content_rev'], result.blocks,
+                                      max_chunks=configuration.MAX_CHUNKS)
+            except ParseError as error:
+                raise ValueError('MAX_CHUNKS exceeded; entire scan aborted') from error
+        total += len(chunks)
+        if total > configuration.MAX_CHUNKS:
+            raise ValueError('MAX_CHUNKS exceeded; entire scan aborted')
+        # 4. 当前状态与正文一起切换；诊断只保留版本、哈希、计数和异常类型。
+        row['status'] = result.status
+        item = {'id': str(uuid4()), 'file_id': row['id'], 'relpath': row['relpath'],
+                'content_rev': row['content_rev'], 'sha256': row['sha256'], 'status': result.status,
+                'error_code': result.error_code, 'exception_type': result.exception_type,
+                'block_count': len(result.blocks), 'chunks': chunks,
+                'started_at': started_at, 'finished_at': utc_now()}
+        parsed.append(item)
+        if result.error_code:
+            errors.append({'relpath': row['relpath'], 'error_code': result.error_code})
+    return parsed, reused

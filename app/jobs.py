@@ -33,6 +33,14 @@ def start_scan_job(data_dir, scan_id):
             raise RuntimeError('Scan job is not queued')
 
 
+# 保存实际正在执行的阶段供 GET 轮询读取，不伪造百分比或文件级就绪状态。
+def set_scan_phase(data_dir, scan_id, phase):
+    if phase not in ('hashing', 'parsing', 'committing'):
+        raise ValueError('Unknown scan phase')
+    with database_session(data_dir) as db:
+        db.execute("UPDATE jobs SET phase=? WHERE id=? AND state='running'", (phase, scan_id))
+
+
 # 在文件更新所在事务中保存最终报告、结束时间和任务完成状态。
 def save_scan_result(db, scan_id, report):
     row = db.execute('SELECT started_at FROM jobs WHERE id=?', (scan_id,)).fetchone()
@@ -46,7 +54,9 @@ def save_scan_result(db, scan_id, report):
 # 为未结束任务保存失败状态与错误回执，不覆盖已经完成的结果。
 def fail_scan_job(data_dir, scan_id, code):
     with database_session(data_dir) as db:
-        row = db.execute('SELECT root_id,started_at FROM jobs WHERE id=?', (scan_id,)).fetchone()
+        # 终态任务直接返回，不重复构造失败报告；UPDATE 仍保留状态条件，防止覆盖已有结果。
+        row = db.execute("SELECT root_id,started_at FROM jobs WHERE id=? AND state IN ('queued','running')",
+                         (scan_id,)).fetchone()
         if row is None:
             return
         finished = utc_now()
@@ -67,7 +77,7 @@ def read_job(data_dir, scan_id):
     result = dict(row)
     raw_result = result.pop('result_json')
     result['result'] = json.loads(raw_result) if raw_result else None
-    result['progress'] = 'finished' if result['state'] in ('succeeded', 'failed', 'interrupted') else result['state']
+    result['progress'] = 'finished' if result['state'] in ('succeeded', 'failed', 'interrupted') else result['phase']
     return result
 
 
@@ -125,7 +135,7 @@ class ScanManager:
             self._pending.add(scan_id)
             try:
                 # 5. 占用受理容量后交给单后台线程，不等待扫描完成即可返回 202 所需的任务编号。
-                self._worker.submit(self._run, scan_id, root_id)
+                self._worker.submit(self._run, scan_id, root_id, verify_content)
             except RuntimeError:
                 # 6. 若线程池无法接单，释放容量并保存失败，不能留下永远等待的任务。
                 self._pending.discard(scan_id)
@@ -134,13 +144,14 @@ class ScanManager:
             return response
 
     # 持应用变更锁执行扫描，记录异常并在结束时释放任务受理容量。
-    def _run(self, scan_id, root_id):
+    def _run(self, scan_id, root_id, verify_content):
         from app.scan import scan_root
         try:
             # 1. 进入实际扫描前取得共享变更锁，后续执行器也须使用同一个锁对象。
             with self.change_lock:
                 # 服务生命周期已经持有数据目录进程锁；工作线程只需持应用变更锁。
-                scan_root(self.configuration, root_id, scan_id=scan_id, acquire_process_lock=False)
+                scan_root(self.configuration, root_id, scan_id=scan_id, acquire_process_lock=False,
+                          verify_content=verify_content)
         except Exception:
             # 2. 扫描异常时补记未结束任务失败；已有终态不会被重复覆盖。
             fail_scan_job(self.configuration.DATA_DIR, scan_id, 'scan_aborted')

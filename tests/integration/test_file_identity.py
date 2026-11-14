@@ -287,7 +287,7 @@ def test_cli_readonly_modes_do_not_write_and_full_scan_syncs(authorized, tmp_pat
     config.write_text('DATA_DIR = ' + json.dumps(str(settings.DATA_DIR)) + '\nROOT_PATH = '
                       + json.dumps(str(root)) + '\n')
     command = [sys.executable, '-m', 'scripts.scan', '--config', str(config), '--root-id', 'demo']
-    for flags in (['--metadata-only'], ['--verify-content']):
+    for flags in (['--metadata-only'], ['--verify-hash']):
         result = subprocess.run(command + flags, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stdout + result.stderr
         assert rows(settings) == []

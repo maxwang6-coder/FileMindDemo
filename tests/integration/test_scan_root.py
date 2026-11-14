@@ -153,20 +153,23 @@ def test_limits_abort_all_file_changes_but_save_failed_job(authorized):
         assert db.execute('SELECT state,error_code FROM jobs').fetchall() == [('failed', 'max_files_exceeded')]
 
 
-# 验证数据库从版本 1 迁移到 2 后原文件编号和记录保持不变。
+# 验证从真实的版本 1 表集合迁移到当前版本，原文件编号和记录保持不变。
 def test_v1_database_migrates_without_losing_identity(authorized):
     config, root = authorized
     (root / 'keep.txt').write_bytes(b'a')
     scan.scan_root(config, 'demo')
     before = read_file_records(config.DATA_DIR, 'demo')
     with sqlite3.connect(config.DATA_DIR / DB_NAME) as db:
+        db.execute('DROP TABLE chunks')
+        db.execute('DROP TABLE parse_attempts')
         db.execute('DROP TABLE jobs')
         db.execute('DROP TABLE idempotency')
         db.execute('PRAGMA user_version=1')
     check_existing_database(config.DATA_DIR)
     assert read_file_records(config.DATA_DIR, 'demo') == before
     with sqlite3.connect(config.DATA_DIR / DB_NAME) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+        from app.db import SCHEMA_VERSION
+        assert db.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION
 
 
 # 验证正式扫描入口的重复稳定、复制独立编号、改名保号与删除标记。
