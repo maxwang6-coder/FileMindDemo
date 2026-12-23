@@ -1,5 +1,6 @@
-"""A1/A2 数据库结构、已知版本迁移、文件身份与当前正文的短事务操作。"""
+"""A1—A3 数据库、文件身份及当前正文证据；读取只在统一复核通过后放行。"""
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +13,47 @@ from app.paths import checked_directory, validate_data_root
 
 
 DB_NAME = 'filemind.sqlite3'
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
+
+# 根授权版本与受限管理待办；不保存新旧正文或扩展后续文件写操作。
+ROOT_SCHEMA = (
+    "ALTER TABLE roots ADD COLUMN alias TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE roots ADD COLUMN ino INTEGER',
+    'ALTER TABLE roots ADD COLUMN binding_rev INTEGER NOT NULL DEFAULT 1',
+    "ALTER TABLE roots ADD COLUMN grant_source TEXT NOT NULL DEFAULT 'legacy'",
+    'ALTER TABLE roots ADD COLUMN confirmed_at TEXT',
+    'ALTER TABLE jobs ADD COLUMN binding_rev INTEGER',
+    '''CREATE TABLE root_operations (
+        id TEXT PRIMARY KEY, action TEXT NOT NULL, root_id TEXT,
+        state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
+        payload_json TEXT NOT NULL, result_json TEXT, error_code TEXT,
+        created_at TEXT NOT NULL, finished_at TEXT
+    )''',
+)
+
+# A4 只扩展任务与根级调度状态，不保存另一份全文或扩大资料授权。
+FRESHNESS_SCHEMA = (
+    "ALTER TABLE jobs ADD COLUMN relpath TEXT",
+    "ALTER TABLE jobs ADD COLUMN payload_json TEXT",
+    "ALTER TABLE jobs ADD COLUMN due_at REAL",
+    "CREATE UNIQUE INDEX active_file_job ON jobs(root_id,relpath) WHERE kind='file' AND state IN ('queued','running')",
+    '''CREATE TABLE freshness (
+        root_id TEXT PRIMARY KEY REFERENCES roots(id),
+        paused INTEGER NOT NULL DEFAULT 0,
+        revision INTEGER NOT NULL DEFAULT 0,
+        last_light TEXT,
+        last_full TEXT,
+        last_full_attempt REAL,
+        full_pending INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT
+    )''',
+)
+
+
+class StaleReference(Exception):
+    pass
+
+
 # 字段中文说明使用 SQL 注释；SQLite 没有独立的列 COMMENT 元数据。
 # 修改注释不升级结构版本，也不会给已有数据库自动补写建表文本中的注释。
 CONTENT_SCHEMA = (
@@ -211,16 +252,20 @@ def register_root(db: sqlite3.Connection, root_id: str, root: Path, data_dir: Pa
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', root_id):
         raise ValueError('root_id must use 1-64 letters, digits, underscores or hyphens')
     _, root = validate_data_root(data_dir, root)
-    for row in db.execute('SELECT id, path, dev FROM roots'):
+    for row in db.execute('SELECT id,path,dev,ino FROM roots'):
         existing = Path(row['path'])
         if row['id'] == root_id:
-            if existing != root or row['dev'] != root.stat().st_dev:
+            info = root.stat()
+            if existing != root or row['dev'] != info.st_dev or (row['ino'] is not None and row['ino'] != info.st_ino):
                 raise ValueError('root_id is already bound to another directory or device')
             return
         if root.is_relative_to(existing) or existing.is_relative_to(root):
             raise ValueError('Authorized roots cannot overlap')
     db.execute('INSERT INTO roots(id,path,dev) VALUES(?,?,?)',
                (root_id, str(root), root.stat().st_dev))
+    info = root.stat()
+    db.execute("UPDATE roots SET alias=?,ino=?,grant_source='cli',confirmed_at=? WHERE id=?",
+               (root_id, info.st_ino, utc_now(), root_id))
 
 
 # 创建或迁移已知数据库结构，并按本机配置登记根目录，保留既有记录。
@@ -252,6 +297,25 @@ def initialize_database(configuration: Settings, *, root_id: str = 'demo') -> Pa
                 db.execute(statement)
             db.execute('PRAGMA user_version=3')
             version = 3
+        if version == 3:
+            for statement in FRESHNESS_SCHEMA:
+                db.execute(statement)
+            db.execute('PRAGMA user_version=4')
+            version = 4
+        if version == 4:
+            for statement in ROOT_SCHEMA:
+                db.execute(statement)
+            # 仅为旧路径、设备仍符合登记的根采集新观察，不接受已经改变的绑定。
+            for row in db.execute('SELECT id,path,dev FROM roots').fetchall():
+                try:
+                    root = checked_directory(row['path'])
+                    info = root.stat()
+                    if info.st_dev == row['dev']:
+                        db.execute('UPDATE roots SET ino=? WHERE id=?', (info.st_ino, row['id']))
+                except (OSError, ValueError):
+                    pass
+            db.execute('PRAGMA user_version=5')
+            version = 5
         if version != SCHEMA_VERSION:
             raise ValueError(f'Unsupported database version: {version}')
         if configuration.ROOT_PATH is not None:
@@ -268,7 +332,7 @@ def check_existing_database(data_dir: Path):
     with read_database(data_dir) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
     # 读连接关闭后才迁移，连接生命周期统一交给 read_database 管理。
-    if version in (1, 2):
+    if version in (1, 2, 3, 4):
         initialize_database(Settings(DATA_DIR=data_dir))
     elif version != SCHEMA_VERSION:
         raise ValueError(f'Unsupported database version: {version}')
@@ -276,9 +340,8 @@ def check_existing_database(data_dir: Path):
 
 # 核对根登记与当前本机授权的路径、设备号和启用状态，返回可访问的根。
 def get_registered_root(configuration: Settings, root_id: str) -> Path:
-    if configuration.ROOT_PATH is None:
+    if configuration.ROOT_PATH is None and not configuration.USE_SAVED_ROOTS:
         raise PermissionError('ROOT_PATH has not been authorized locally')
-    _, root = validate_data_root(configuration.DATA_DIR, configuration.ROOT_PATH)
     path = _database_path(configuration.DATA_DIR)
     if not path.is_file():
         raise ValueError('Initialize the database and register the root first')
@@ -286,17 +349,37 @@ def get_registered_root(configuration: Settings, root_id: str) -> Path:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
         if version != SCHEMA_VERSION:
             raise ValueError(f'Unsupported database version: {version}')
-        row = connection.execute('SELECT path, dev, enabled FROM roots WHERE id=?',
+        row = connection.execute('SELECT path,dev,enabled,ino FROM roots WHERE id=?',
                                  (root_id,)).fetchone()
     if row is None:
         raise ValueError('Unknown root_id; register it through the local CLI first')
     if not row['enabled']:
         raise PermissionError('The registered root is disabled')
-    if row['path'] != str(root):
+    if not configuration.USE_SAVED_ROOTS and row['path'] != str(configuration.ROOT_PATH):
         raise PermissionError('Registered root does not match the current ROOT_PATH grant')
-    if row['dev'] != root.stat().st_dev:
+    _, root = validate_data_root(configuration.DATA_DIR, Path(row['path']))
+    info = root.stat()
+    if row['dev'] != info.st_dev:
         raise PermissionError('Registered root device has changed')
+    if row['ino'] is None or row['ino'] != info.st_ino:
+        raise PermissionError('Registered root directory identity requires confirmation')
     return root
+
+
+# 读取逻辑授权版本；长操作在开始和提交/返回前比较，不把路径相同当作授权未变。
+def root_binding(data_dir, root_id):
+    with read_database(data_dir) as db:
+        row = db.execute('SELECT path,dev,ino,enabled,binding_rev FROM roots WHERE id=?', (root_id,)).fetchone()
+    if row is None:
+        raise ValueError('Unknown root')
+    return tuple(row)
+
+
+# 按 ID 读取当前完整文件记录；只取应用数据库，不访问源文件或扩大根授权。
+def read_file_record(data_dir: Path, file_id: str) -> dict | None:
+    with read_database(data_dir) as connection:
+        row = connection.execute('SELECT * FROM files WHERE id=?', (file_id,)).fetchone()
+    return dict(row) if row is not None else None
 
 
 # 读取指定根的全部文件登记，作为本次身份协调的旧记录快照。
@@ -341,7 +424,9 @@ def apply_content_records(db: sqlite3.Connection, parsed: list[dict], *, max_chu
     from app.parse import PARSER_VERSION
     # 1. 即使本次只扫描不解析，内容变更、缺失和不可用也必须清除旧派生正文。
     db.execute('''DELETE FROM chunks WHERE NOT EXISTS (
-        SELECT 1 FROM files f WHERE f.id=chunks.file_id AND f.status='ready'
+        SELECT 1 FROM files f WHERE f.id=chunks.file_id AND (f.status='ready' OR
+        (f.status='stale' AND EXISTS (SELECT 1 FROM jobs j WHERE j.root_id=f.root_id
+            AND j.relpath=f.relpath AND j.kind='file' AND j.state IN ('queued','running'))))
         AND f.content_rev=chunks.content_rev)''')
     indexed_at = utc_now()
     # 2. 按文件整份替换；失败结果也删旧块，但只写无正文的诊断记录。
@@ -365,41 +450,120 @@ def apply_content_records(db: sqlite3.Connection, parsed: list[dict], *, max_chu
         raise ValueError('MAX_CHUNKS exceeded; entire scan aborted')
 
 
-# 读取指定文件的当前原文块；复核本机授权、文件状态/版本与源文件指纹，拒绝历史或失效证据。
-# 这是 A2 内部读取函数，尚未提供 A3 搜索或预览 HTTP 接口。
-def read_current_chunks(configuration: Settings, file_id: str) -> list[dict]:
-    from app.parse import PARSER_VERSION
-    from app.scan import _metadata, _open_hash_source, _signature, FileMetadata
+# 统一核对内存绑定记录与当前数据库行、数据库指纹与实际源文件属性。
+# 每次仅安全打开源文件一次，不读取全文；属性检查后仍复查授权及数据库行，避免跨版本放行。
+def current_file(configuration: Settings, file_id: str, *, expected: dict | None = None) -> tuple[dict, Path]:
+    from app.scan import ALLOWED_EXTENSIONS, FileMetadata, _metadata, _open_hash_source, _signature
     import os
     import stat
-    # 1. ID 只用于数据库查找；调用者不能通过此接口提供任意磁盘路径。
-    with read_database(configuration.DATA_DIR) as db:
-        row = db.execute('SELECT * FROM files WHERE id=?', (file_id,)).fetchone()
-    if row is None:
-        return []
-    root = get_registered_root(configuration, row['root_id'])
-    if row['status'] != 'ready':
-        return []
-    expected = FileMetadata(row['relpath'], row['size'], row['mtime_ns'], row['ctime_ns'], row['dev'], row['ino'])
+    # 1. 用数据库当前整行与调用方原先绑定的记录比较，不能只确认同一 ID 仍然存在。
+    record = read_file_record(configuration.DATA_DIR, file_id)
+    if record is None:
+        raise FileNotFoundError('unknown_file')
+    root = get_registered_root(configuration, record['root_id'])
+    grant = root_binding(configuration.DATA_DIR, record['root_id'])
+    if expected is not None and record != expected:
+        raise StaleReference('stale_reference')
+    if record['status'] not in ('ready', 'discovered', 'unsupported'):
+        raise StaleReference('file_unavailable')
+    if Path(record['relpath']).suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise StaleReference('unsupported_extension')
+    expected_source = FileMetadata(record['relpath'], record['size'], record['mtime_ns'],
+                                   record['ctime_ns'], record['dev'], record['ino'])
     try:
-        # 2. 返回正文前核对磁盘对象仍是这个版本；不把数据库 ready 当作永久有效的证明。
-        with _open_hash_source(root, row['relpath']) as source:
+        # 2. 磁盘只比较 dev/ino/size/mtime_ns；安全打开继续拒绝链接、排除路径及非普通文件。
+        with _open_hash_source(root, record['relpath']) as source:
             info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or _signature(_metadata(row['relpath'], info)) != _signature(expected):
-                return []
+            if not stat.S_ISREG(info.st_mode) or _signature(_metadata(record['relpath'], info)) != _signature(expected_source):
+                raise StaleReference('source_changed')
+    except OSError:
+        raise StaleReference('source_unavailable') from None
+    # 3. 磁盘属性检查期间，授权或文件登记也可能变化；这里复查数据库，不再重复打开源文件。
+    get_registered_root(configuration, record['root_id'])
+    if root_binding(configuration.DATA_DIR, record['root_id']) != grant:
+        raise StaleReference('root_binding_changed')
+    if read_file_record(configuration.DATA_DIR, file_id) != record:
+        raise StaleReference('stale_reference')
+    return record, root / record['relpath']
+
+
+# 核对文件名结果仍指向原授权位置；允许内容更新或编辑器同名替换，不读取正文。
+# 路径/根/路径版本必须保持绑定，且当前路径仍是可安全打开的白名单普通文件。
+def current_named_file(configuration: Settings, file_id: str, *, expected: dict) -> dict:
+    from app.scan import ALLOWED_EXTENSIONS, _open_hash_source
+    import os
+    import stat
+
+    # 1. 名称结果只绑定身份和位置，不把旧内容版本、大小或修改时间作为返回条件。
+    record = read_file_record(configuration.DATA_DIR, file_id)
+    binding = ('id', 'root_id', 'relpath', 'path_rev')
+    if record is None or any(record[key] != expected[key] for key in binding):
+        raise StaleReference('stale_reference')
+    root = get_registered_root(configuration, record['root_id'])
+    grant = root_binding(configuration.DATA_DIR, record['root_id'])
+    if Path(record['relpath']).suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise StaleReference('unsupported_extension')
+
+    # 2. 逐层拒绝链接及越界路径，确认同名文件仍存在；不要求旧正文指纹仍然一致。
+    try:
+        with _open_hash_source(root, record['relpath']) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_dev != root.stat().st_dev:
+                raise StaleReference('source_unavailable')
+    except OSError:
+        raise StaleReference('source_unavailable') from None
+
+    # 3. 检查期间登记的路径或授权若已变化仍拒绝；内容变化时返回最新登记的元数据。
+    get_registered_root(configuration, record['root_id'])
+    latest = read_file_record(configuration.DATA_DIR, file_id)
+    if latest is None or any(latest[key] != record[key] for key in binding):
+        raise StaleReference('stale_reference')
+    if root_binding(configuration.DATA_DIR, record['root_id']) != grant:
+        raise StaleReference('root_binding_changed')
+    return latest
+
+
+# 按绑定文件记录查询有效块，再一次性复核整份来源；只有通过后才能输出原文。
+# chunk_ids=None 读取全部当前块，空集合只核对文件；任何失败均抛异常，不混成“无正文”。
+def read_file_evidence(configuration: Settings, file_id: str, *, expected: dict | None = None,
+                       chunk_ids: Sequence[str] | None = None) -> tuple[dict, list[dict]]:
+    from app.parse import PARSER_VERSION
+    # 1. 绑定调用方所见的完整记录；没有绑定时在本次读取开始取得，之后不换成新版基线。
+    record = expected if expected is not None else read_file_record(configuration.DATA_DIR, file_id)
+    if record is None:
+        raise FileNotFoundError('unknown_file')
+    if record['id'] != file_id:
+        raise StaleReference('stale_reference')
+    get_registered_root(configuration, record['root_id'])
+    blocks = []
+    # 2. 一条参数化查询同时核验块 ID、所属文件/根、内容版本、当前解析规则及 ready 状态。
+    if chunk_ids is None or chunk_ids:
+        sql = '''SELECT c.* FROM chunks c JOIN files f ON f.id=c.file_id
+            WHERE c.file_id=? AND f.root_id=? AND f.status='ready'
+            AND f.content_rev=? AND c.content_rev=f.content_rev AND c.parser_version=?'''
+        parameters = [file_id, record['root_id'], record['content_rev'], PARSER_VERSION]
+        if chunk_ids is not None:
+            sql += ' AND c.id IN (' + ','.join('?' for _ in chunk_ids) + ')'
+            parameters.extend(chunk_ids)
         with read_database(configuration.DATA_DIR) as db:
-            current = db.execute('SELECT * FROM files WHERE id=?', (file_id,)).fetchone()
-            if current is None or dict(current) != dict(row):
-                return []
-            blocks = db.execute('''SELECT c.* FROM chunks c JOIN files f ON f.id=c.file_id
-                WHERE c.file_id=? AND f.status='ready' AND c.content_rev=f.content_rev
-                AND c.parser_version=? ORDER BY c.seq''', (file_id, PARSER_VERSION)).fetchall()
-        # 3. 读取完成后再复核授权与源路径；未来外部变化仍需下一次调用重新检查。
-        get_registered_root(configuration, row['root_id'])
-        with _open_hash_source(root, row['relpath']) as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or _signature(_metadata(row['relpath'], info)) != _signature(expected):
-                return []
-    except (OSError, ValueError):
+            rows = db.execute(sql + ' ORDER BY c.seq', parameters).fetchall()
+        blocks = [{**dict(row), 'locator': json.loads(row['locator_json'])} for row in rows]
+    # 3. 对原始绑定记录做最终统一复核；数据库和磁盘同时更新为新版也不能放行旧块。
+    current_file(configuration, file_id, expected=record)
+    return record, blocks
+
+
+# 保留 A2 的列表读取约定；复用统一证据入口，不再自行前后打开源文件。
+# 首次根授权失败继续向上传递；已授权读取中失效返回空列表，不保留历史正文。
+def read_current_chunks(configuration: Settings, file_id: str) -> list[dict]:
+    record = read_file_record(configuration.DATA_DIR, file_id)
+    if record is None:
         return []
-    return [{**dict(block), 'locator': json.loads(block['locator_json'])} for block in blocks]
+    get_registered_root(configuration, record['root_id'])
+    if record['status'] != 'ready':
+        return []
+    try:
+        _, blocks = read_file_evidence(configuration, file_id, expected=record)
+        return blocks
+    except (StaleReference, OSError, ValueError):
+        return []

@@ -217,11 +217,14 @@ class DocxParser(Parser):
 def _parse_worker(source: Path, result_path: Path, limits: ParseLimits):
     logging.disable(logging.CRITICAL)
     try:
-        parser_type = {'.txt': TextParser, '.md': TextParser, '.pdf': PdfParser, '.docx': DocxParser}
-        parser = parser_type.get(source.suffix.lower())
-        if parser is None:
+        parser_types: dict[str, type[Parser]] = {
+            '.txt': TextParser, '.md': TextParser, '.pdf': PdfParser, '.docx': DocxParser}
+        parser_class = parser_types.get(source.suffix.lower())
+        if parser_class is None:
             raise ParseError('unsupported_extension', 'unsupported')
-        blocks = parser(limits).parse(source)
+        # 把“解析器类”与“解析器实例”分开，便于沿 parse 契约追踪各格式实现。
+        parser = parser_class(limits)
+        blocks = parser.parse(source)
         payload = {'status': 'ready', 'blocks': [asdict(block) for block in blocks]}
     except ParseError as error:
         cause = error.__cause__ or error

@@ -43,6 +43,7 @@ def main():
                 report = scan_root(configuration, args.root_id,
                                    acquire_process_lock=False,
                                    verify_content=args.verify_content,
+                                   stable_sample_seconds=configuration.STABLE_SAMPLE_SECONDS if args.verify_content else 0,
                                    max_file_bytes=args.max_file_mib * 1024 * 1024)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         result_mode = 'metadata_only' if args.metadata_only else 'content_hashes' if args.verify_hash else 'root_scan'

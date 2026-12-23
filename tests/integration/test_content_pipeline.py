@@ -435,23 +435,28 @@ def test_chunk_limit_includes_existing_other_root(authorized, tmp_path):
     assert raw_chunks(settings) == before
 
 
-# 验证真实 schema 2 保留原文件与扫描报告，再增量迁移到 schema 3，重复迁移不丢数据。
-def test_v2_migration_preserves_files_and_scan_history(authorized):
+# 验证真实 schema 2 保留原文件与报告，再逐级迁移到当前版本；先去掉新版新增结构。
+def test_v2_migration_preserves_files_and_scan_history(authorized, strip_root_schema):
     settings, root = authorized
     (root / 'notes.txt').write_bytes(b'metadata only')
     report = scan.scan_root(settings, 'demo')
     before = file_rows(settings)
     with sqlite3.connect(settings.DATA_DIR / DB_NAME) as db:
+        strip_root_schema(db)
         db.execute('DROP TABLE chunks')
         db.execute('DROP TABLE parse_attempts')
         db.execute('ALTER TABLE jobs DROP COLUMN phase')
+        db.execute('DROP INDEX active_file_job')
+        for column in ('relpath', 'payload_json', 'due_at'):
+            db.execute(f'ALTER TABLE jobs DROP COLUMN {column}')
+        db.execute('DROP TABLE freshness')
         db.execute('PRAGMA user_version=2')
     check_existing_database(settings.DATA_DIR)
     check_existing_database(settings.DATA_DIR)
     assert file_rows(settings) == before
     assert read_job(settings.DATA_DIR, report['scan_id'])['result'] == report
     with read_database(settings.DATA_DIR) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION == 3
+        assert db.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION == 5
         assert db.execute('SELECT count(*) FROM chunks').fetchone()[0] == 0
 
 

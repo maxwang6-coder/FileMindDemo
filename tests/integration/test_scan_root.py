@@ -154,16 +154,18 @@ def test_limits_abort_all_file_changes_but_save_failed_job(authorized):
 
 
 # 验证从真实的版本 1 表集合迁移到当前版本，原文件编号和记录保持不变。
-def test_v1_database_migrates_without_losing_identity(authorized):
+def test_v1_database_migrates_without_losing_identity(authorized, strip_root_schema):
     config, root = authorized
     (root / 'keep.txt').write_bytes(b'a')
     scan.scan_root(config, 'demo')
     before = read_file_records(config.DATA_DIR, 'demo')
     with sqlite3.connect(config.DATA_DIR / DB_NAME) as db:
+        strip_root_schema(db)
         db.execute('DROP TABLE chunks')
         db.execute('DROP TABLE parse_attempts')
         db.execute('DROP TABLE jobs')
         db.execute('DROP TABLE idempotency')
+        db.execute('DROP TABLE freshness')
         db.execute('PRAGMA user_version=1')
     check_existing_database(config.DATA_DIR)
     assert read_file_records(config.DATA_DIR, 'demo') == before

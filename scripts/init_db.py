@@ -24,7 +24,7 @@ def main():
         with data_directory_lock(configuration.DATA_DIR):
             initialize_database(configuration, root_id=args.root_id)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-        parser.exit(1, f'Initialization failed: {error}\n')
+        parser.exit(1, f'Initialization failed: {error}\n位置或设备变化请使用 python -m scripts.roots --config <本机配置> preview/rebind，普通初始化不会覆盖旧绑定。\n')
     print(f'Database schema version {SCHEMA_VERSION} initialized; existing records preserved.')
 
 

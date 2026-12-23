@@ -1,15 +1,19 @@
 #!/bin/sh
-# npm 启动包装：优先使用系统 Node.js，缺少时使用项目本机工具。
+# npm 启动包装：由用户级 nvm 选择 .nvmrc 中的 Node 及配套 npm，依赖仍安装在本项目。
 set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
-if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-    node_dir="$project_dir/.tools/node-v24.22.2-darwin-arm64/bin"
-    if [ ! -x "$node_dir/node" ]; then
-        echo '请安装受支持的 Node.js（>=22.12），然后重新执行此命令。' >&2
-        exit 1
-    fi
-    PATH="$node_dir:$PATH"
-    export PATH
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+    echo '未找到 nvm。请先按 README 安装用户级 nvm，再在项目根目录执行 nvm install。' >&2
+    exit 1
 fi
+# nvm 是第三方 shell 函数；加载及切换期间不对其内部变量启用 nounset。
+set +u
+. "$NVM_DIR/nvm.sh" --no-use
+if ! nvm use --silent; then
+    echo '项目所需 Node.js 尚未安装。请在项目根目录执行 nvm install，然后重试。' >&2
+    exit 1
+fi
+set -u
 exec npm "$@"

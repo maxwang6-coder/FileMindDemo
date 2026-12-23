@@ -408,7 +408,9 @@ def _absent_in_complete_scope(relpath: str, directories: dict[str, set[str]]) ->
 # 独立调用默认自行取得进程锁；服务内已持锁且串行的工作线程才可关闭重复取锁。
 def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MAX_HASH_BYTES,
               sleep=time.sleep, acquire_process_lock: bool = True, scan_id: str | None = None,
-              verify_content: bool = False) -> dict:
+              verify_content: bool = False, target_paths: set[str] | None = None,
+              checkpoint=None, sample_guard=None, stable_sample_seconds: float = 0,
+              expected_binding_rev: int | None = None) -> dict:
     from app.jobs import create_scan_job, start_scan_job, fail_scan_job, save_scan_result, set_scan_phase
 
     # 1. 校验当前根授权；独立 CLI 自行持进程锁，服务工作线程复用服务已持有的锁。
@@ -416,6 +418,10 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
     guard = data_directory_lock(configuration.DATA_DIR) if acquire_process_lock else nullcontext()
     with guard:
         root = get_registered_root(configuration, root_id)
+        from app.db import root_binding
+        binding = root_binding(configuration.DATA_DIR, root_id)
+        if expected_binding_rev is not None and binding[-1] != expected_binding_rev:
+            raise RuntimeError('Root binding changed before scan')
         # 2. 复用网页已创建的任务，或为独立调用新建任务，再记录 running 与开始时间。
         if scan_id is None:
             scan_id = create_scan_job(configuration.DATA_DIR, root_id)
@@ -432,16 +438,47 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
             # 4. 按目录收集候选和成功范围，再逐文件稳定哈希；失败文件不混入稳定身份输入。
             set_scan_phase(configuration.DATA_DIR, scan_id, 'hashing')
             candidates, directories, skipped, errors = _enumerate_scan_scope(configuration, root)
-            observations = [_hash_file(root, item, max_bytes=max_file_bytes, sleep=sleep)
-                            for item in candidates]
+            observations = []
+            preserved = []
+            by_path = {row['relpath']: row for row in previous if row['status'] != 'missing'}
+            if stable_sample_seconds:
+                # 独立 CLI 无 HTTP 或其他 worker 待办；统一等待一次，再逐文件核对第二次采样。
+                sleep(stable_sample_seconds)
+            for item in candidates:
+                old = by_path.get(item.relpath)
+                if target_paths is not None and item.relpath not in target_paths:
+                    # 文件级工作只读目标字节；其他文件原样保留，不让旧哈希伪装成本轮校验。
+                    if old is not None:
+                        preserved.append(dict(old))
+                    continue
+                if checkpoint is not None:
+                    checkpoint()
+                stable_sample = True
+                if stable_sample_seconds:
+                    try:
+                        with _open_hash_source(root, item.relpath) as stream:
+                            stable_sample = _signature(_metadata(item.relpath, os.fstat(stream.fileno()))) == _signature(item)
+                    except OSError:
+                        stable_sample = False
+                if not stable_sample or (sample_guard is not None and not sample_guard(item)):
+                    observations.append(FileHashResult(**asdict(item), sha256=None,
+                                                       status='unstable', attempts=0,
+                                                       error_code='changed_during_sampling'))
+                    continue
+                observations.append(_hash_file(root, item, max_bytes=max_file_bytes, sleep=sleep))
             stable = [item for item in observations if item.status == 'stable']
             # 5. 复核哈希后的对象状态，并找出当前只有一个硬链接名字的文件，辅助唯一改名判断。
             single_links = _validate_hash_observations(root, stable)
-            observed = {item.relpath for item in observations}
+            observed = {item.relpath for item in candidates}
             # 6. 只在成功完整枚举的范围中寻找消失的旧路径；不可访问范围不能推断删除。
             missing_paths = {old['relpath'] for old in previous if old['status'] != 'missing'
                              and old['relpath'] not in observed
-                             and _absent_in_complete_scope(old['relpath'], directories)}
+                             and _absent_in_complete_scope(old['relpath'], directories)
+                             and not (target_paths is not None and any(
+                                 candidate.relpath not in target_paths
+                                 and candidate.relpath not in by_path
+                                 and (candidate.st_dev, candidate.st_ino) == (old['dev'], old['ino'])
+                                 for candidate in candidates))}
             # 完整目录名单和安全路径复核必须同时支持缺失判断，避免误标已重新出现的文件。
             for relpath in missing_paths:
                 if not _path_is_missing(root, relpath):
@@ -449,7 +486,7 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
             # 7. 对稳定文件协调新增、修改、改名和缺失身份，得到尚未写库的计划。
             plan = plan_identity_changes(root_id, previous, [asdict(item) for item in stable],
                                          confirmed_missing=missing_paths, single_link_paths=single_links)
-            records = list(plan.records)
+            records = list(plan.records) + preserved
             by_path = {row['relpath']: row for row in previous if row['status'] != 'missing'}
             failures = [item for item in observations if item.status != 'stable']
             # 8. 单文件失败保留旧身份或创建失败登记，超限映射 unsupported；失败报告不给可用哈希。
@@ -477,9 +514,8 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
             reused = {}
             if verify_content:
                 set_scan_phase(configuration.DATA_DIR, scan_id, 'parsing')
-                unchanged_ids = {item.file_id for item in plan.changes if item.action == 'unchanged'}
                 parsed, reused = _prepare_content(configuration, root_id, stable, records,
-                                                  max_file_bytes, errors, unchanged_ids=unchanged_ids)
+                                                  max_file_bytes, errors, checkpoint=checkpoint)
             # 11. 汇总正常动作、失败和跳过数量；正文只入 chunks，不进入任务报告或日志。
             counts = dict(plan.counts, scanned=len(observations), stable=len(stable),
                           failed=len(failures), unavailable=len(unavailable),
@@ -495,7 +531,7 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
             # 解析可能改变最终状态；按 ID 建一次索引，报告逐文件直接取值，不反复遍历 records。
             status_by_id = {row['id']: row['status'] for row in records}
             report = {'mode': 'root_scan', 'scan_id': scan_id, 'root_id': root_id,
-                      'verify_content': verify_content, 'verified_hashes': True,
+                      'verify_content': verify_content, 'verified_hashes': target_paths is None,
                       'complete': not errors, 'applied': True, 'counts': counts,
                       'file_count': len(observations), 'skipped': skipped, 'errors': errors,
                       'files': [{**asdict(item), 'status': status_by_id[item.file_id]}
@@ -519,13 +555,24 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
             # 13. 短事务内核验根与旧记录快照，文件、正文、诊断与报告一起提交或回滚。
             set_scan_phase(configuration.DATA_DIR, scan_id, 'committing')
             with database_session(configuration.DATA_DIR) as db:
-                grant = db.execute('SELECT path,dev,enabled FROM roots WHERE id=?', (root_id,)).fetchone()
+                grant = db.execute('SELECT path,dev,enabled,ino,binding_rev FROM roots WHERE id=?', (root_id,)).fetchone()
                 if grant is None or not grant['enabled'] or grant['path'] != str(root) or grant['dev'] != root.stat().st_dev:
                     raise RuntimeError('Root authorization changed during scan')
+                if tuple(grant) != (binding[0], binding[1], binding[3], binding[2], binding[4]):
+                    raise RuntimeError('Root binding changed during scan')
                 apply_file_records(db, root_id, records=records,
                                    missing_ids=[item.file_id for item in plan.missing], previous=previous)
                 apply_content_records(db, parsed, max_chunks=configuration.MAX_CHUNKS if verify_content else None)
                 save_scan_result(db, scan_id, report)
+                db.execute('INSERT OR IGNORE INTO freshness(root_id) VALUES(?)', (root_id,))
+                db.execute('UPDATE freshness SET revision=revision+1 WHERE root_id=?', (root_id,))
+                if verify_content and target_paths is None:
+                    # CLI 与手动完整扫描都登记真实结果，部分成功不能覆盖上一次完整成功时间。
+                    db.execute('''UPDATE freshness SET last_full_attempt=?,last_light=?,
+                        last_full=CASE WHEN ? THEN ? ELSE last_full END,
+                        full_pending=0,error_code=? WHERE root_id=?''',
+                               (time.time(), utc_now(), report['complete'], utc_now(),
+                                None if report['complete'] else 'partial_verification', root_id))
             return report
         except Exception as error:
             # 14. 全局异常不继续应用文件计划；保存结构化失败原因后向调用方报告错误。
@@ -544,10 +591,10 @@ def scan_root(configuration: Settings, root_id: str, *, max_file_bytes: int = MA
             raise
 
 
-# 复用身份计划中完全未变化且正文完整的 ready 文件，其余稳定文件串行解析。
+# 复用稳定哈希相同、版本与正文块完整的文件；允许恢复待办保护的 stale 当前块。
 # 复用不生成解析诊断，也不重写正文；保留块与新增块共同计入全库上限。
 # records 属于本次内存计划，只有外层复核来源并提交事务后才成为数据库当前状态。
-def _prepare_content(configuration, root_id, stable, records, max_file_bytes, errors, *, unchanged_ids):
+def _prepare_content(configuration, root_id, stable, records, max_file_bytes, errors, *, checkpoint=None):
     from app.chunks import chunk_blocks
     from app.parse import PARSER_VERSION, ParseError, ParseLimits, parse_file
     limits = ParseLimits(max_file_bytes=max_file_bytes,
@@ -562,7 +609,7 @@ def _prepare_content(configuration, root_id, stable, records, max_file_bytes, er
     with read_database(configuration.DATA_DIR) as db:
         candidates = db.execute('''SELECT f.id, count(*) AS chunk_count
             FROM files f JOIN chunks c ON c.file_id=f.id
-            WHERE f.root_id=? AND f.status='ready'
+            WHERE f.root_id=? AND f.status IN ('ready','stale')
             GROUP BY f.id
             HAVING min(c.content_rev)=f.content_rev AND max(c.content_rev)=f.content_rev
                 AND min(c.parser_version)=? AND max(c.parser_version)=?
@@ -572,7 +619,17 @@ def _prepare_content(configuration, root_id, stable, records, max_file_bytes, er
                         AND a.parser_version=? AND a.status='ready'
                     ORDER BY a.rowid DESC LIMIT 1)''',
             (root_id, PARSER_VERSION, PARSER_VERSION, PARSER_VERSION)).fetchall()
-        reused = {row['id']: row['chunk_count'] for row in candidates if row['id'] in unchanged_ids}
+        old_rows = {row['id']: dict(row) for row in db.execute('SELECT * FROM files WHERE root_id=?', (root_id,))}
+        # 只有哈希、版本仍一致的当前块能恢复 ready；失效标志本身不是内容变化的证据。
+        stable_paths = {item.relpath for item in stable}
+        reusable = {row['id']: row for row in records if row['id'] in old_rows
+                    and row['relpath'] in stable_paths
+                    and row['sha256'] == old_rows[row['id']]['sha256']
+                    and row['content_rev'] == old_rows[row['id']]['content_rev']}
+        reused = {row['id']: row['chunk_count'] for row in candidates if row['id'] in reusable}
+        for row in records:
+            if row['id'] in reused:
+                row['status'] = 'ready'
         # 2. 总量包含其他根的当前块和本次保留的块，全部复用时也不能绕过上限。
         total = db.execute('''SELECT count(*) FROM chunks c JOIN files f ON f.id=c.file_id
             WHERE f.root_id!=? AND f.status='ready' AND f.content_rev=c.content_rev''', (root_id,)).fetchone()[0]
@@ -582,6 +639,8 @@ def _prepare_content(configuration, root_id, stable, records, max_file_bytes, er
     parsed = []
     # 3. 在创建临时副本之前跳过复用文件；其余文件一次回收一个解析进程再处理下一个。
     for observation in stable:
+        if checkpoint is not None:
+            checkpoint()
         row = by_path[observation.relpath]
         if row['id'] in reused:
             continue

@@ -22,7 +22,8 @@ def session(tmp_path, monkeypatch):
     root = tmp_path / 'documents'
     root.mkdir()
     (root / 'notes.txt').write_bytes(b'lesson')
-    settings = Settings(DATA_DIR=tmp_path / 'data', ROOT_PATH=root)
+    settings = Settings(DATA_DIR=tmp_path / 'data', ROOT_PATH=root, STABLE_SAMPLE_SECONDS=0.01,
+                        AUTO_UPDATE_ENABLED=False)
     initialize_database(settings, root_id='demo')
     tokens = []
     monkeypatch.setattr(main, 'print_session_token', lambda token, origin: tokens.append(token))
@@ -68,7 +69,8 @@ def test_scan_api_runs_and_persists_report_without_paths_or_tokens(session):
     conflict = client.post('/api/scans', headers={**headers, 'Idempotency-Key': 'scan-once'}, json={'root_id': 'demo', 'verify_content': False})
     assert conflict.status_code == 409
     with sqlite3.connect(settings.DATA_DIR / DB_NAME) as db:
-        assert db.execute('SELECT count(*) FROM jobs').fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM jobs WHERE kind='scan'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM jobs WHERE kind='file'").fetchone()[0] == 1
 
 
 # 验证扫描鉴权、来源、参数、请求编号与未知 ID 校验，GET 不启动扫描。
